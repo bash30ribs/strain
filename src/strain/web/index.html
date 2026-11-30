@@ -1,0 +1,585 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Strain · Self-Hosted Mobile Workstation</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to content</a>
+
+  <header class="topbar">
+    <div class="brand-group">
+      <span class="brand-mark" aria-hidden="true">S//</span>
+      <div class="brand-copy">
+        <h1 class="brand-title">Strain</h1>
+        <p class="brand-sub" id="host-subtitle">Zero-cloud private workstation control</p>
+      </div>
+    </div>
+
+    <div class="toolbar-actions">
+      <span class="pill" id="api-version-pill">API v1</span>
+      <span class="badge" id="metric-badge">—</span>
+      <button type="button" id="install-pwa-btn" class="btn secondary" hidden>Install App</button>
+      <button type="button" id="inhibit-btn" class="btn secondary">Awake: Off</button>
+      <button type="button" id="theme-btn" class="btn secondary" aria-label="Toggle color theme">Theme</button>
+      <button type="button" id="refresh-btn" class="btn secondary">Refresh</button>
+      <button type="button" id="auth-btn" class="btn primary">Unlock</button>
+    </div>
+  </header>
+
+  <nav class="tabbar" aria-label="Workstation panels">
+    <div class="tablist" role="tablist" aria-label="Control sections">
+      <button type="button" role="tab" id="tab-overview" aria-selected="true" aria-controls="panel-overview" tabindex="0" data-panel="panel-overview">Host &amp; Launch</button>
+      <button type="button" role="tab" id="tab-terminal" aria-selected="false" aria-controls="panel-terminal" tabindex="-1" data-panel="panel-terminal">tmux &amp; Agent</button>
+      <button type="button" role="tab" id="tab-laptop" aria-selected="false" aria-controls="panel-laptop" tabindex="-1" data-panel="panel-laptop">Laptop &amp; Files</button>
+      <button type="button" role="tab" id="tab-cipher" aria-selected="false" aria-controls="panel-cipher" tabindex="-1" data-panel="panel-cipher">Jarvis &amp; Loop</button>
+      <button type="button" role="tab" id="tab-diff" aria-selected="false" aria-controls="panel-diff" tabindex="-1" data-panel="panel-diff">Git Diff</button>
+      <button type="button" role="tab" id="tab-mobile" aria-selected="false" aria-controls="panel-mobile" tabindex="-1" data-panel="panel-mobile">Mobile &amp; VPN</button>
+      <button type="button" role="tab" id="tab-setup" aria-selected="false" aria-controls="panel-setup" tabindex="-1" data-panel="panel-setup">Hardening &amp; WoL</button>
+    </div>
+  </nav>
+
+  <main id="main-content" class="main-container" tabindex="-1">
+    <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview">
+      <div class="grid-two">
+        <section class="card">
+          <div class="card-head">
+            <h2>Private Host Telemetry</h2>
+            <span class="pill teal" id="privacy-pill">0 Cloud</span>
+          </div>
+          <dl class="kv-list">
+            <dt>OS / Kernel</dt><dd id="kv-os">—</dd>
+            <dt>WireGuard</dt><dd id="kv-wg">—</dd>
+            <dt>LAN Wi-Fi</dt><dd id="kv-lan">—</dd>
+            <dt>Firewall / SSH</dt><dd id="kv-sec">—</dd>
+            <dt>USB ADB</dt><dd id="kv-adb">—</dd>
+            <dt>Antigravity CLI</dt><dd id="kv-agy">—</dd>
+          </dl>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>Guarded Project Launch</h2>
+            <span class="pill cobalt">Git Required</span>
+          </div>
+
+          <form id="project-form" class="stack-form" novalidate>
+            <div class="field">
+              <label for="project-path">Add Git Repository Path</label>
+              <span id="project-path-hint" class="hint">Must be a dedicated folder with its own <code>.git</code> (not <code>~</code> or <code>/</code>).</span>
+              <div class="inline-row">
+                <input id="project-path" name="path" type="text" autocomplete="off" required aria-describedby="project-path-hint" data-error="project-path-error" placeholder="/home/user/projects/my-app">
+                <button type="submit" class="btn secondary">Register</button>
+              </div>
+              <div id="project-path-error" class="error-msg">
+                <span role="img" aria-label="Error">!</span> Enter a valid directory path.
+              </div>
+            </div>
+          </form>
+
+          <form id="launch-form" class="stack-form" novalidate>
+            <div class="field">
+              <label for="active-workspace">Active Git Repository</label>
+              <select id="active-workspace" name="workspace" required data-error="workspace-error">
+                <option value="">Register a Git repository above...</option>
+              </select>
+              <div id="workspace-error" class="error-msg">
+                <span role="img" aria-label="Error">!</span> Select or register a Git repository first.
+              </div>
+            </div>
+
+            <div class="field-pair">
+              <div class="field">
+                <label for="launch-session">tmux Session</label>
+                <span id="session-hint" class="hint">Letters, digits, <code>.</code>, <code>_</code>, <code>-</code></span>
+                <input id="launch-session" name="session" type="text" value="strain" pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,47}" required aria-describedby="session-hint" data-error="session-error">
+                <div id="session-error" class="error-msg">
+                  <span role="img" aria-label="Error">!</span> Use 1–48 alphanumeric, dot, underscore, or dash characters.
+                </div>
+              </div>
+              <div class="field">
+                <label for="launch-mode">Agent Mode</label>
+                <select id="launch-mode" name="mode">
+                  <option value="accept-edits">accept-edits</option>
+                  <option value="plan">plan</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field-pair">
+              <div class="field">
+                <label for="launch-isolation">Sandbox Boundary</label>
+                <select id="launch-isolation" name="isolation">
+                  <option value="agy-sandbox">agy --sandbox</option>
+                  <option value="bwrap">Bubblewrap + agy</option>
+                  <option value="host">Host shell</option>
+                </select>
+              </div>
+              <label class="checkbox-row" for="launch-inhibit">
+                <input id="launch-inhibit" name="inhibit" type="checkbox" checked>
+                <span>Hold awake lock</span>
+              </label>
+            </div>
+
+            <div class="field">
+              <label for="launch-prompt">Optional Initial Prompt</label>
+              <textarea id="launch-prompt" name="prompt" rows="2" placeholder="Leave blank for interactive session..."></textarea>
+            </div>
+
+            <div class="action-row">
+              <button type="submit" class="btn primary">Launch Agent in tmux</button>
+              <button type="button" id="launch-shell-btn" class="btn secondary">Shell-Only tmux</button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </div>
+
+    <div role="tabpanel" id="panel-terminal" aria-labelledby="tab-terminal" hidden>
+      <div class="stack-gap">
+        <section class="card">
+          <div class="card-head wrap-head">
+            <div class="head-meta">
+              <h2>Live tmux Stream</h2>
+              <span class="badge" id="ws-status-badge">Disconnected</span>
+            </div>
+            <div class="action-row">
+              <label class="visually-hidden" for="session-select">Active tmux session</label>
+              <select id="session-select"></select>
+              <button type="button" id="capture-btn" class="btn secondary">Pull</button>
+              <button type="button" id="kill-session-btn" class="btn danger">Kill</button>
+            </div>
+          </div>
+
+          <div class="terminal-wrap" role="region" aria-label="tmux terminal stream" tabindex="0">
+            <pre id="tmux-output" class="terminal-pre">No tmux session selected.</pre>
+          </div>
+
+          <div class="keybar" role="group" aria-label="Mobile quick keys">
+            <button type="button" class="btn key-btn" data-raw-key="Enter">Enter</button>
+            <button type="button" class="btn key-btn" data-raw-key="Tab">Tab</button>
+            <button type="button" class="btn key-btn" data-raw-key="Escape">Esc</button>
+            <button type="button" class="btn key-btn" data-raw-key="C-c">Ctrl+C</button>
+            <button type="button" class="btn key-btn" data-raw-key="Up">Up</button>
+            <button type="button" class="btn key-btn" data-raw-key="Down">Down</button>
+            <button type="button" class="btn key-btn" data-literal-key="y">y</button>
+            <button type="button" class="btn key-btn" data-literal-key="n">n</button>
+          </div>
+
+          <form id="tmux-send-form" class="inline-row">
+            <label class="visually-hidden" for="tmux-input">Terminal command</label>
+            <input id="tmux-input" type="text" autocomplete="off" placeholder="Send command or prompt to active tmux pane...">
+            <button type="submit" class="btn primary">Send</button>
+          </form>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2>One-Shot Agent Turn (<code>agy -p</code>)</h2>
+            <span class="pill teal" id="job-status-pill">idle</span>
+          </div>
+          <form id="agy-job-form" class="stack-form" novalidate>
+            <div class="field">
+              <label for="agy-job-prompt">Run non-interactive sandboxed task</label>
+              <div class="inline-row">
+                <input id="agy-job-prompt" type="text" required data-error="job-prompt-error" placeholder="Run tests and summarize failures...">
+                <button type="submit" class="btn primary">Run</button>
+              </div>
+              <div id="job-prompt-error" class="error-msg">
+                <span role="img" aria-label="Error">!</span> Enter a prompt first.
+              </div>
+            </div>
+          </form>
+          <div class="terminal-wrap" role="region" aria-label="One-shot job output" tabindex="0">
+            <pre id="agy-job-output" class="terminal-pre">No task executed yet.</pre>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <div role="tabpanel" id="panel-diff" aria-labelledby="tab-diff" hidden>
+      <section class="card stack-gap">
+        <div class="card-head wrap-head">
+          <h2>Git Diff &amp; Safe Revert</h2>
+          <div class="action-row">
+            <span class="badge" id="git-branch-badge">—</span>
+            <button type="button" id="diff-refresh-btn" class="btn secondary">Reload</button>
+            <button type="button" id="revert-selected-btn" class="btn danger" disabled>Revert Selected</button>
+          </div>
+        </div>
+        <div id="git-files-list" class="check-group" role="group" aria-label="Modified files"></div>
+        <div class="terminal-wrap" role="region" aria-label="Unified git diff" tabindex="0">
+          <pre id="git-diff-pre" class="terminal-pre">Select a Git workspace to inspect changes.</pre>
+        </div>
+      </section>
+    </div>
+
+    <div role="tabpanel" id="panel-mobile" aria-labelledby="tab-mobile" hidden>
+      <div class="grid-two">
+        <section class="card stack-gap">
+          <div class="card-head">
+            <h2>Mobile PWA Pairing &amp; USB ADB</h2>
+            <span class="pill teal" id="tls-pill">HTTP</span>
+          </div>
+          <p class="muted">Pair your phone browser by scanning the QR code or pasting the pairing URL. Tokens live only in the URL fragment and never hit server logs.</p>
+          <div class="action-row">
+            <button type="button" id="pair-target-auto" class="btn secondary">Auto QR</button>
+            <button type="button" id="pair-target-lan" class="btn secondary">Wi-Fi QR</button>
+            <button type="button" id="pair-target-wg" class="btn secondary">WireGuard QR</button>
+            <button type="button" id="adb-reverse-btn" class="btn primary">USB ADB Reverse</button>
+          </div>
+          <div class="qr-box">
+            <img id="pair-qr-img" alt="Mobile pairing QR code" hidden>
+            <p id="pair-qr-fallback" class="muted">Unlock to generate pairing QR code.</p>
+          </div>
+          <div class="action-row">
+            <code id="pair-url-preview" class="url-chip">—</code>
+            <button type="button" id="copy-pair-url-btn" class="btn secondary">Copy URL</button>
+            <a id="download-ca-link" class="btn secondary" href="/api/v1/tls/ca.crt" hidden>Download CA Cert</a>
+          </div>
+        </section>
+
+        <section class="card stack-gap">
+          <div class="card-head">
+            <h2>Self-Hosted WireGuard (Wi-Fi ↔ Cellular)</h2>
+            <span class="pill cobalt" id="wg-status-pill">Unconfigured</span>
+          </div>
+          <p class="muted">Pure peer-to-peer WireGuard owned entirely by you. No third-party accounts or cloud servers.</p>
+          <form id="wg-init-form" class="stack-form" novalidate>
+            <div class="field-pair">
+              <div class="field">
+                <label for="wg-endpoint">Public IP or DDNS</label>
+                <span id="wg-endpoint-hint" class="hint">Used by your phone on cellular data (e.g. <code>home.example.org</code>)</span>
+                <input id="wg-endpoint" type="text" autocomplete="off" aria-describedby="wg-endpoint-hint" placeholder="203.0.113.10">
+              </div>
+              <div class="field">
+                <label for="wg-port">UDP Port</label>
+                <input id="wg-port" type="number" min="1" max="65535" value="51820" required data-error="wg-port-error">
+                <div id="wg-port-error" class="error-msg">
+                  <span role="img" aria-label="Error">!</span> Enter a UDP port between 1 and 65535.
+                </div>
+              </div>
+            </div>
+            <button type="submit" class="btn secondary">Initialize / Update Server</button>
+          </form>
+
+          <form id="wg-peer-form" class="stack-form" novalidate>
+            <div class="field">
+              <label for="wg-peer-name">Add Mobile Peer</label>
+              <span id="wg-peer-hint" class="hint">Creates unique Curve25519 keypair + PSK + scannable WireGuard QR</span>
+              <div class="inline-row">
+                <input id="wg-peer-name" type="text" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}" aria-describedby="wg-peer-hint" data-error="wg-peer-error" placeholder="my-phone">
+                <button type="submit" class="btn primary">Add Peer</button>
+              </div>
+              <div id="wg-peer-error" class="error-msg">
+                <span role="img" aria-label="Error">!</span> Use 1–32 letters, numbers, underscores, or dashes.
+              </div>
+            </div>
+          </form>
+
+          <ul id="wg-peers-list" class="artifact-list"></ul>
+        </section>
+      </div>
+    </div>
+
+    <div role="tabpanel" id="panel-setup" aria-labelledby="tab-setup" hidden>
+      <div class="grid-two">
+        <section class="card stack-gap">
+          <div class="card-head">
+            <h2>Arch Self-Hosted Hardening</h2>
+            <span class="pill cobalt">Zero WAN Ports</span>
+          </div>
+          <p class="muted">Inspect generated nftables, WireGuard, SSH, and systemd configs before exporting or applying them.</p>
+          <ul id="provision-list" class="artifact-list"></ul>
+        </section>
+
+        <section class="card stack-gap">
+          <div class="card-head">
+            <h2>Wake-on-LAN Targets</h2>
+            <span class="pill teal">UDP 9</span>
+          </div>
+          <form id="wol-add-form" class="stack-form" novalidate>
+            <div class="field-pair">
+              <div class="field">
+                <label for="wol-name">Alias</label>
+                <input id="wol-name" type="text" required data-error="wol-name-error" placeholder="workstation">
+                <div id="wol-name-error" class="error-msg">
+                  <span role="img" aria-label="Error">!</span> Enter a short alias for this machine.
+                </div>
+              </div>
+              <div class="field">
+                <label for="wol-mac">Ethernet MAC</label>
+                <input id="wol-mac" type="text" required pattern="([0-9A-Fa-f]{2}[:\-\.]?){5}[0-9A-Fa-f]{2}" data-error="wol-mac-error" placeholder="aa:bb:cc:dd:ee:ff">
+                <div id="wol-mac-error" class="error-msg">
+                  <span role="img" aria-label="Error">!</span> Enter a valid 6-byte MAC address.
+                </div>
+              </div>
+            </div>
+            <button type="submit" class="btn secondary">Save Target</button>
+          </form>
+          <ul id="wol-targets-list" class="artifact-list"></ul>
+        </section>
+      </div>
+    </div>
+
+    <div role="tabpanel" id="panel-laptop" aria-labelledby="tab-laptop" hidden>
+      <div class="grid-two">
+        <section class="card stack-gap">
+          <div class="card-head">
+            <h2>Laptop File Explorer</h2>
+            <span class="pill teal" id="laptop-path-pill">~</span>
+          </div>
+          <div id="laptop-breadcrumbs" class="action-row" aria-label="Directory breadcrumbs"></div>
+          <div class="action-row">
+            <button type="button" id="laptop-up-btn" class="btn secondary">Up</button>
+            <button type="button" id="laptop-refresh-btn" class="btn secondary">Refresh</button>
+            <button type="button" id="laptop-term-here-btn" class="btn secondary">Open Shell Here</button>
+            <label class="checkbox-row ml-auto">
+              <input type="checkbox" id="laptop-hidden-chk">
+              <span>Show dotfiles</span>
+            </label>
+          </div>
+          <form id="laptop-mkdir-form" class="inline-row" novalidate>
+            <div class="field flex-grow">
+              <label for="laptop-mkdir-name">Create Subfolder</label>
+              <input id="laptop-mkdir-name" type="text" required data-error="laptop-mkdir-error" placeholder="new-folder">
+              <div id="laptop-mkdir-error" class="error-msg">
+                <span role="img" aria-label="Error">!</span> Enter a folder name.
+              </div>
+            </div>
+            <button type="submit" class="btn secondary">New Folder</button>
+          </form>
+          <ul id="laptop-fs-list" class="artifact-list fs-list"></ul>
+        </section>
+
+        <div class="stack-gap">
+          <section class="card stack-gap">
+            <div class="card-head">
+              <h2>Remote App &amp; URL Launcher</h2>
+              <span class="pill cobalt">No Shell</span>
+            </div>
+            <form id="laptop-launch-form" class="stack-form" novalidate>
+              <div class="field">
+                <label for="laptop-launch-target">App Alias, Binary, or HTTPS URL</label>
+                <span id="laptop-launch-hint" class="hint">Try <code>terminal</code>, <code>browser</code>, <code>files</code>, <code>antigravity</code>, or <code>http://127.0.0.1:5000</code>.</span>
+                <div class="inline-row">
+                  <input id="laptop-launch-target" type="text" required aria-describedby="laptop-launch-hint" data-error="laptop-launch-error" placeholder="antigravity">
+                  <button type="submit" class="btn primary">Launch</button>
+                </div>
+                <div id="laptop-launch-error" class="error-msg">
+                  <span role="img" aria-label="Error">!</span> Enter an allowed app name or URL.
+                </div>
+              </div>
+            </form>
+            <div class="action-row">
+              <button type="button" class="btn secondary laptop-quick-launch" data-target="terminal">Terminal</button>
+              <button type="button" class="btn secondary laptop-quick-launch" data-target="files">Files</button>
+              <button type="button" class="btn secondary laptop-quick-launch" data-target="browser">Browser</button>
+              <button type="button" class="btn secondary laptop-quick-launch" data-target="antigravity">Antigravity</button>
+            </div>
+          </section>
+
+          <section class="card stack-gap">
+            <div class="card-head">
+              <h2>Processes &amp; User Services</h2>
+              <button type="button" id="laptop-procs-refresh" class="btn secondary">Refresh</button>
+            </div>
+            <div class="field">
+              <label for="laptop-proc-filter">Filter Processes</label>
+              <input id="laptop-proc-filter" type="search" placeholder="python, agy, ollama, firefox...">
+            </div>
+            <ul id="laptop-proc-list" class="artifact-list fs-list"></ul>
+            <details>
+              <summary class="muted">User Systemd Services</summary>
+              <ul id="laptop-svc-list" class="artifact-list fs-list mt-sm"></ul>
+            </details>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div role="tabpanel" id="panel-cipher" aria-labelledby="tab-cipher" hidden>
+      <div class="grid-two">
+        <section class="card stack-gap">
+          <div class="card-head">
+            <h2>CIPHER Local Jarvis Bridge</h2>
+            <span class="pill" id="cipher-status-pill">Checking...</span>
+          </div>
+          <p class="muted" id="cipher-status-meta">Loopback-only integration (`127.0.0.1:5000` -> Ollama `127.0.0.1:11434`). Works independently or bridged.</p>
+          <div class="action-row">
+            <button type="button" id="cipher-start-btn" class="btn primary">Start CIPHER</button>
+            <button type="button" id="cipher-stop-btn" class="btn secondary">Stop Managed</button>
+            <button type="button" id="cipher-refresh-btn" class="btn secondary">Refresh</button>
+          </div>
+
+          <div class="field-pair">
+            <div class="field">
+              <label for="cipher-chat-model">Local Chat LLM</label>
+              <select id="cipher-chat-model"></select>
+            </div>
+            <div class="field">
+              <label for="cipher-critic-model">Local Critic LLM</label>
+              <select id="cipher-critic-model"></select>
+            </div>
+          </div>
+          <button type="button" id="cipher-save-models-btn" class="btn secondary">Save Local Models</button>
+
+          <div id="cipher-chat-log" class="terminal-wrap chat-log" role="log" aria-label="CIPHER Jarvis conversation" tabindex="0">CIPHER conversation ready.</div>
+          <form id="cipher-chat-form" class="inline-row" novalidate>
+            <div class="field flex-grow">
+              <label for="cipher-chat-input">Command or Local AI Prompt</label>
+              <input id="cipher-chat-input" type="text" required data-error="cipher-chat-error" placeholder="volume 40 · or · answer this: review status">
+              <div id="cipher-chat-error" class="error-msg">
+                <span role="img" aria-label="Error">!</span> Enter a command or prompt.
+              </div>
+            </div>
+            <button type="submit" class="btn primary">Send</button>
+          </form>
+
+          <div>
+            <h3 class="subhead">Automation Traps</h3>
+            <ul id="cipher-traps-list" class="artifact-list"></ul>
+          </div>
+        </section>
+
+        <section class="card stack-gap">
+          <div class="card-head">
+            <h2>Antigravity ↔ CIPHER Verify Loop</h2>
+            <span class="pill cobalt" id="cipher-loop-pill">Idle</span>
+          </div>
+          <p class="muted">CIPHER orchestrates Antigravity builds, executes tests + HTTP probes, and feeds mismatches back until verified.</p>
+          <form id="cipher-loop-form" class="stack-form" novalidate>
+            <div class="field">
+              <label for="cipher-loop-workspace">Target Git Repository</label>
+              <span id="cipher-loop-ws-hint" class="hint">Defaults to active project, or enter any validated Git repo inside your home folder.</span>
+              <input id="cipher-loop-workspace" type="text" required aria-describedby="cipher-loop-ws-hint" data-error="cipher-loop-ws-error" placeholder="/home/ribs/Projects/my-app">
+              <div id="cipher-loop-ws-error" class="error-msg">
+                <span role="img" aria-label="Error">!</span> Enter a valid Git project path.
+              </div>
+            </div>
+            <div class="field">
+              <label for="cipher-loop-goal">Build Goal for Antigravity</label>
+              <textarea id="cipher-loop-goal" rows="2" required data-error="cipher-loop-goal-error" placeholder="Build or fix feature X and keep all unit tests passing."></textarea>
+              <div id="cipher-loop-goal-error" class="error-msg">
+                <span role="img" aria-label="Error">!</span> Describe what Antigravity should build or fix.
+              </div>
+            </div>
+            <div class="field">
+              <label for="cipher-loop-script">User Acceptance Script &amp; Expected Outcome</label>
+              <textarea id="cipher-loop-script" rows="2" placeholder="1. Run pytest / unittest. 2. Start app & check expected output."></textarea>
+            </div>
+            <div class="field-pair">
+              <div class="field">
+                <label for="cipher-loop-verify">Verify Command (optional)</label>
+                <input id="cipher-loop-verify" type="text" placeholder="pytest -q">
+              </div>
+              <div class="field">
+                <label for="cipher-loop-iters">Max Iterations</label>
+                <input id="cipher-loop-iters" type="number" min="1" max="6" value="3">
+              </div>
+            </div>
+            <div class="field-pair">
+              <div class="field">
+                <label for="cipher-loop-probe-start">Launch Command (optional)</label>
+                <input id="cipher-loop-probe-start" type="text" placeholder="python3 app.py">
+              </div>
+              <div class="field">
+                <label for="cipher-loop-probe-url">Loopback Probe URL (optional)</label>
+                <input id="cipher-loop-probe-url" type="url" placeholder="http://127.0.0.1:8080/health">
+              </div>
+            </div>
+            <div class="field">
+              <label for="cipher-loop-probe-text">Expected Probe Substring (optional)</label>
+              <input id="cipher-loop-probe-text" type="text" placeholder="OK">
+            </div>
+            <button type="submit" class="btn primary">Start Build → Run → Verify Loop</button>
+          </form>
+
+          <div class="card-head">
+            <h3 class="subhead-tight">Active &amp; Recent Loops</h3>
+            <button type="button" id="cipher-loops-refresh" class="btn secondary">Refresh</button>
+          </div>
+          <ul id="cipher-loops-list" class="artifact-list fs-list"></ul>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <p class="visually-hidden">Screen reader announcements</p>
+  <div id="aria-announcer" aria-live="polite" class="visually-hidden"></div>
+  <div id="toast-region" role="region" aria-label="Notifications" class="toast-region"></div>
+
+  <dialog id="auth-dialog" closedby="any" aria-labelledby="auth-title">
+    <h1 id="auth-title">Unlock Strain Control</h1>
+    <p class="muted">Enter the pairing token shown by <code>strain serve</code> or <code>strain token</code>.</p>
+    <form id="auth-form" class="stack-form" novalidate>
+      <div class="field">
+        <label for="auth-token-input">Pairing Token</label>
+        <input id="auth-token-input" type="password" autocomplete="current-password" required autofocus data-error="auth-token-error">
+        <div id="auth-token-error" class="error-msg">
+          <span role="img" aria-label="Error">!</span> Paste your pairing token.
+        </div>
+      </div>
+      <p id="auth-error" class="form-error" aria-live="polite"></p>
+      <div class="dialog-actions">
+        <button type="button" id="auth-cancel-btn" class="btn secondary">Cancel</button>
+        <button type="submit" class="btn primary">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-title">
+    <h1 id="confirm-title">Confirm Action</h1>
+    <p id="confirm-message" class="muted"></p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="btn secondary" autofocus>Cancel</button>
+      <button value="confirm" id="confirm-accept-btn" class="btn danger">Confirm</button>
+    </form>
+  </dialog>
+
+  <dialog id="artifact-dialog" closedby="any" aria-labelledby="artifact-title">
+    <div class="card-head">
+      <h1 id="artifact-title">Configuration</h1>
+      <button type="button" id="artifact-copy-btn" class="btn secondary">Copy</button>
+    </div>
+    <p id="artifact-meta" class="muted"></p>
+    <div id="artifact-qr-wrap" class="qr-box" hidden>
+      <img id="artifact-qr-img" alt="WireGuard mobile peer QR code">
+    </div>
+    <div class="terminal-wrap" role="region" aria-label="Generated configuration text" tabindex="0">
+      <pre id="artifact-pre" class="terminal-pre"></pre>
+    </div>
+    <form method="dialog" class="dialog-actions">
+      <button value="close" class="btn primary" autofocus>Close</button>
+    </form>
+  </dialog>
+
+  <dialog id="file-editor-dialog" closedby="any" aria-labelledby="file-editor-title">
+    <div class="card-head">
+      <h1 id="file-editor-title">File Preview</h1>
+      <span class="pill" id="file-editor-meta">—</span>
+    </div>
+    <p id="file-editor-path" class="muted mono"></p>
+    <div class="field">
+      <label for="file-editor-text">File Contents</label>
+      <textarea id="file-editor-text" rows="14" class="mono"></textarea>
+    </div>
+    <p id="file-editor-note" class="muted"></p>
+    <div class="dialog-actions">
+      <button type="button" id="file-editor-close-btn" class="btn secondary">Close</button>
+      <button type="button" id="file-editor-save-btn" class="btn primary">Save Changes</button>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import shlex
+import socket
+import ssl
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from starlette.testclient import TestClient
+
+from strain.cipher_bridge import CipherBridge, CipherPrivacyError, discover_cipher_dir, validate_local_cipher_url
+from strain.config import StateStore
+from strain.crypto_net import ensure_tls_certs
+from strain.laptop import (
+    LaptopPathError,
+    LaptopPermissionError,
+    create_directory,
+    launch_app_or_url,
+    list_directory,
+    list_processes,
+    read_file_preview,
+    terminate_process,
+    write_text_file,
+)
+from strain.server import create_app
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _init_git_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "dev@example.local"], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "Dev"], check=True)
+    (path / "app.py").write_text("VALUE = 'OLD'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "app.py"], check=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-q", "-m", "init"], check=True)
+
+
+def test_laptop_fs_security_boundaries_and_editing(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("TOP_SECRET_OUTSIDE", encoding="utf-8")
+
+    proj = home / "projects" / "demo"
+    proj.mkdir(parents=True)
+    (proj / ".env").write_text("SECRET_KEY=do_not_leak", encoding="utf-8")
+    (proj / ".env.example").write_text("SECRET_KEY=placeholder\n", encoding="utf-8")
+    (proj / "notes.txt").write_text("hello world\n", encoding="utf-8")
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id_ed25519").write_text("PRIVATE KEY", encoding="utf-8")
+    (proj / "escape_link.txt").symlink_to(outside)
+
+    with pytest.raises(LaptopPathError):
+        list_directory(str(tmp_path), home_dir=home)
+
+    listing = list_directory(str(proj), home_dir=home, include_hidden=True)
+    by_name = {e["name"]: e for e in listing["entries"]}
+    assert by_name[".env"]["blocked"] is True
+    assert by_name["escape_link.txt"]["blocked"] is True
+    assert by_name[".env.example"]["blocked"] is False
+
+    with pytest.raises(LaptopPermissionError):
+        read_file_preview(str(proj / ".env"), home_dir=home)
+
+    with pytest.raises(LaptopPermissionError):
+        read_file_preview(str(home / ".ssh" / "id_ed25519"), home_dir=home)
+
+    with pytest.raises(LaptopPathError):
+        read_file_preview(str(proj / "escape_link.txt"), home_dir=home)
+
+    example = read_file_preview(str(proj / ".env.example"), home_dir=home)
+    assert example["editable"] is True
+    assert "placeholder" in example["content"]
+
+    created = create_directory(str(proj / "sub"), home_dir=home)
+    assert Path(created["path"]).is_dir()
+
+    written = write_text_file(str(proj / "sub" / "hello.py"), "print('hi')\n", home_dir=home)
+    assert written["size"] == len("print('hi')\n")
+    assert read_file_preview(str(proj / "sub" / "hello.py"), home_dir=home)["content"] == "print('hi')\n"
+
+    with pytest.raises(LaptopPermissionError):
+        write_text_file(str(proj / ".env"), "OVERWRITE=1", home_dir=home)
+
+    bin_file = proj / "blob.bin"
+    bin_file.write_bytes(b"\x00\x01\x02binary")
+    bin_prev = read_file_preview(str(bin_file), home_dir=home)
+    assert bin_prev["binary"] is True
+    assert bin_prev["editable"] is False
+
+
+def test_laptop_process_guards_and_launcher() -> None:
+    procs = list_processes(limit=10)
+    assert procs
+
+    with pytest.raises(LaptopPermissionError):
+        terminate_process(1)
+
+    with pytest.raises(LaptopPermissionError):
+        terminate_process(os.getpid())
+
+    with pytest.raises(LaptopPermissionError):
+        terminate_process(os.getppid())
+
+    with pytest.raises(LaptopPathError):
+        launch_app_or_url("bash; rm -rf /", dry_run=True)
+
+    dry = launch_app_or_url("https://127.0.0.1:8420", dry_run=True)
+    assert dry["kind"] == "url"
+    assert dry["command"][-1] == "https://127.0.0.1:8420"
+
+
+def test_cipher_bridge_loopback_policy_and_standalone_fallback(tmp_path: Path) -> None:
+    with pytest.raises(CipherPrivacyError):
+        validate_local_cipher_url("https://evil.example:5000")
+
+    with pytest.raises(CipherPrivacyError):
+        validate_local_cipher_url("http://8.8.8.8:5000")
+
+    assert validate_local_cipher_url("http://127.0.0.1:5000") == "http://127.0.0.1:5000"
+    assert discover_cipher_dir() is not None
+
+    state_dir = tmp_path / "state"
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "readme.txt").write_text("ok", encoding="utf-8")
+
+    unused_port = _free_port()
+    bridge = CipherBridge(base_url=f"http://127.0.0.1:{unused_port}", cipher_dir=tmp_path / "missing")
+    store = StateStore(state_dir=state_dir)
+    token = store.get_or_create_token()
+    app = create_app(state_store=store, home_dir=home, cipher_bridge=bridge)
+
+    with TestClient(app) as client:
+        # Unauthenticated laptop/cipher routes must reject
+        assert client.get("/api/v1/laptop/fs").status_code == 401
+        assert client.get("/api/v1/cipher/status").status_code == 401
+
+        assert client.post("/api/v1/auth/login", json={"token": token}).status_code == 200
+        # Strain keeps working standalone even when CIPHER is offline
+        fs = client.get("/api/v1/laptop/fs").json()
+        assert any(e["name"] == "readme.txt" for e in fs["entries"])
+
+        cst = client.get("/api/v1/cipher/status").json()
+        assert cst["online"] is False
+
+        chat = client.post("/api/v1/cipher/chat", json={"message": "hello"})
+        assert chat.status_code == 503
+
+
+def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
+    web_dir = Path(__file__).resolve().parents[1] / "src" / "strain" / "web"
+    html = (web_dir / "index.html").read_text(encoding="utf-8")
+    js = (web_dir / "app.js").read_text(encoding="utf-8")
+    sw = (web_dir / "sw.js").read_text(encoding="utf-8")
+
+    assert 'style="' not in html
+    assert 'id="panel-laptop"' in html
+    assert 'id="panel-cipher"' in html
+    assert 'id="file-editor-dialog"' in html
+    assert "innerHTML" not in js
+    assert "strain-pwa-v2-1-0" in sw
+
+
+@pytest.mark.asyncio
+async def test_live_strain_and_cipher_two_process_integration(tmp_path: Path) -> None:
+    cipher_dir = discover_cipher_dir()
+    assert cipher_dir is not None, "CIPHER repo must be present for cross-verification"
+
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = home / "demo-project"
+    _init_git_repo(repo)
+    (repo / "test_app.py").write_text(
+        "import unittest\nimport app\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_val(self):\n"
+        "        self.assertEqual(app.VALUE, 'NEW_VERIFIED')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "test_app.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add test"], check=True)
+
+    # Create a tiny local fake `agy` CLI script on PATH so CIPHER runs a real 2-iteration
+    # build -> test (FAIL) -> feedback -> rebuild -> test (PASS) loop cleanly without external calls!
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    counter_file = tmp_path / "agy_calls.txt"
+    fake_agy = fake_bin / "agy"
+    fake_agy.write_text(
+        f"""#!/usr/bin/env python3
+import pathlib, sys
+if "--help" in sys.argv:
+    print("Usage: agy [options]\\n  --mode accept-edits\\n  --output-format stream-json\\n  --sandbox")
+    sys.exit(0)
+if "--version" in sys.argv:
+    print("1.1.16-test")
+    sys.exit(0)
+p = pathlib.Path({str(counter_file)!r})
+n = int(p.read_text()) + 1 if p.is_file() else 1
+p.write_text(str(n))
+target = pathlib.Path.cwd() / "app.py"
+if n == 1:
+    target.write_text("VALUE = 'BROKEN'\\n", encoding="utf-8")
+else:
+    target.write_text("VALUE = 'NEW_VERIFIED'\\n", encoding="utf-8")
+print('{{"type": "done"}}')
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_agy, 0o755)
+
+    cipher_port = _free_port()
+    strain_port = _free_port()
+    cipher_data = tmp_path / "cipher_data"
+    cipher_data.mkdir()
+
+    cipher_env = os.environ.copy()
+    cipher_env["CIPHER_TESTING"] = "1"
+    cipher_env["CIPHER_HOST"] = "127.0.0.1"
+    cipher_env["CIPHER_PORT"] = str(cipher_port)
+    cipher_env["CIPHER_DATA_DIR"] = str(cipher_data)
+    cipher_env["PATH"] = f"{fake_bin}:{cipher_env.get('PATH', '')}"
+
+    cipher_py = cipher_dir / ".venv" / "bin" / "python"
+    py_exe = str(cipher_py) if cipher_py.is_file() else sys.executable
+
+    cipher_proc = subprocess.Popen(
+        [py_exe, str(cipher_dir / "server.py"), "--host", "127.0.0.1", "--port", str(cipher_port)],
+        cwd=str(cipher_dir),
+        env=cipher_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+
+    state_dir = tmp_path / "strain_state"
+    store = StateStore(state_dir=state_dir)
+    token = store.get_or_create_token()
+    certs = ensure_tls_certs(store)
+
+    boot_strain = (
+        "import uvicorn; from pathlib import Path; "
+        "from strain.cipher_bridge import CipherBridge; "
+        "from strain.config import StateStore; from strain.server import create_app; "
+        f"store = StateStore(state_dir=Path({str(state_dir)!r})); "
+        f"bridge = CipherBridge(base_url='http://127.0.0.1:{cipher_port}', cipher_dir=Path({str(cipher_dir)!r})); "
+        f"app = create_app(state_store=store, home_dir=Path({str(home)!r}), tls_enabled=True, listen_port={strain_port}, cipher_bridge=bridge); "
+        f"uvicorn.run(app, host='127.0.0.1', port={strain_port}, ssl_certfile={certs.server_cert_path!r}, ssl_keyfile={certs.server_key_path!r}, log_level='warning')"
+    )
+    strain_proc = subprocess.Popen(
+        [sys.executable, "-c", boot_strain],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+
+    ssl_ctx = ssl.create_default_context(cafile=certs.ca_cert_path)
+    try:
+        async with httpx.AsyncClient(base_url=f"https://127.0.0.1:{strain_port}", verify=ssl_ctx, timeout=15.0) as client:
+            # Wait for Strain + CIPHER both ready
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    h = await client.get("/api/v1/health")
+                    if h.status_code == 200:
+                        break
+                except Exception:
+                    if time.monotonic() > deadline:
+                        raise
+                    await asyncio.sleep(0.15)
+
+            assert (await client.post("/api/v1/auth/login", json={"token": token})).status_code == 200
+
+            # Poll CIPHER status via Strain
+            cst = {}
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                cst = (await client.get("/api/v1/cipher/status")).json()
+                if cst.get("online"):
+                    break
+                await asyncio.sleep(0.15)
+            assert cst["online"] is True
+
+            # Laptop remote file edit & inspect
+            fs = (await client.get(f"/api/v1/laptop/fs?path={repo}")).json()
+            assert any(e["name"] == "app.py" for e in fs["entries"])
+
+            # CIPHER math/intent through Strain bridge
+            chat = await client.post("/api/v1/cipher/chat", json={"message": "calculate 19 * 7"})
+            assert chat.status_code == 200
+            assert "133" in chat.json()["reply"]
+
+            # Workspace guard across bridge (refuses home directory!)
+            bad_loop = await client.post(
+                "/api/v1/cipher/loops",
+                json={"workspace": str(home), "goal": "nope"},
+            )
+            assert bad_loop.status_code == 422
+
+            # Full end-to-end Strain -> CIPHER -> fake agy -> verify unittest -> feedback -> pass!
+            loop_res = await client.post(
+                "/api/v1/cipher/loops",
+                json={
+                    "workspace": str(repo),
+                    "goal": "Set VALUE to NEW_VERIFIED",
+                    "user_script": "Run unittest test_app.py and ensure VALUE == NEW_VERIFIED",
+                    "verify_commands": [f"{shlex.quote(py_exe)} -m unittest test_app.py"],
+                    "max_iterations": 3,
+                    "model": "llama3.2:3b",
+                    "sync": False,
+                },
+            )
+            assert loop_res.status_code == 200
+            loop_id = loop_res.json()["loop"]["id"]
+            job = loop_res.json()["loop"]
+            deadline = time.monotonic() + 45.0
+            while job.get("status") in {"queued", "running"} and time.monotonic() < deadline:
+                await asyncio.sleep(0.25)
+                job = (await client.get(f"/api/v1/cipher/loops/{loop_id}")).json()["loop"]
+            assert job["status"] == "passed", repr(job)
+            assert len(job["iterations"]) == 2
+            assert job["iterations"][0]["verdict"] == "FAIL"
+            assert job["iterations"][1]["verdict"] == "PASS"
+    finally:
+        for p in (strain_proc, cipher_proc):
+            p.terminate()
+            try:
+                p.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                p.kill()
