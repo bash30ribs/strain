@@ -161,6 +161,8 @@ def test_cipher_bridge_loopback_policy_and_standalone_fallback(tmp_path: Path) -
 
 
 def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
+    from strain.cli import _render_user_service_unit
+
     web_dir = Path(__file__).resolve().parents[1] / "src" / "strain" / "web"
     html = (web_dir / "index.html").read_text(encoding="utf-8")
     js = (web_dir / "app.js").read_text(encoding="utf-8")
@@ -171,7 +173,13 @@ def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
     assert 'id="panel-cipher"' in html
     assert 'id="file-editor-dialog"' in html
     assert "innerHTML" not in js
-    assert "strain-pwa-v2-1-0" in sw
+    assert "fetchWithTimeout" in js
+    assert "copyText" in js
+    assert "strain-pwa-v2-1-1" in sw
+
+    unit = _render_user_service_unit(port=8420, tls=False, with_cipher=True)
+    assert "--bind 0.0.0.0 --allow-lan --port 8420 --with-cipher" in unit
+    assert "--tls" not in unit
 
 
 @pytest.mark.asyncio

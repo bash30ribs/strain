@@ -118,12 +118,46 @@ function showToast(message) {
   });
 }
 
+async function fetchWithTimeout(url, opts = {}, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+  try {
+    return await fetch(url, {
+      credentials: 'same-origin',
+      ...opts,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.className = 'visually-hidden';
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand('copy');
+  ta.remove();
+  if (!ok) throw new Error('Clipboard copy unavailable on this origin.');
+}
+
 async function api(url, opts = {}) {
-  const res = await fetch(url, {
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-    ...opts,
-  });
+  const { timeoutMs = 15000, ...rest } = opts;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      headers: { 'Content-Type': 'application/json', ...(rest.headers || {}) },
+      ...rest,
+    },
+    timeoutMs
+  );
   if (res.status === 401) {
     state.authenticated = false;
     updateAuthButton();
@@ -318,7 +352,7 @@ function openArtifactModal(title, meta, text, qrSvg = null) {
 
 async function loadMeta() {
   try {
-    const meta = await fetch('/api/v1/meta').then((r) => r.json());
+    const meta = await fetchWithTimeout('/api/v1/meta', {}, 6000).then((r) => r.json());
     document.getElementById('api-version-pill').textContent = `API v${meta.api_version}`;
     document.getElementById('tls-pill').textContent = meta.tls_enabled ? 'HTTPS' : 'HTTP';
   } catch {}
@@ -639,12 +673,15 @@ async function loadWol() {
 }
 
 async function performLogin(tokenValue) {
-  await fetch('/api/v1/auth/login', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token: tokenValue.trim() }),
-  }).then(async (res) => {
+  await fetchWithTimeout(
+    '/api/v1/auth/login',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: tokenValue.trim() }),
+    },
+    8000
+  ).then(async (res) => {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || 'Authentication failed');
   });
@@ -662,12 +699,16 @@ async function handleHashPairing() {
   const rawToken = decodeURIComponent(hash.slice('#pair='.length));
   history.replaceState(null, '', window.location.pathname + window.location.search);
   if (!rawToken) return false;
+  const sub = document.getElementById('host-subtitle');
+  const prevSub = sub.textContent;
+  sub.textContent = 'Pairing with workstation...';
   try {
     await performLogin(rawToken);
     return true;
   } catch (err) {
+    sub.textContent = prevSub;
     openAuthDialog();
-    document.getElementById('auth-error').textContent = err.message;
+    document.getElementById('auth-error').textContent = err.message || 'QR pairing timed out.';
     return false;
   }
 }
@@ -887,8 +928,12 @@ document.getElementById('adb-reverse-btn').addEventListener('click', async () =>
 document.getElementById('copy-pair-url-btn').addEventListener('click', async () => {
   const url = document.getElementById('pair-url-preview').textContent;
   if (!url || url === '—') return;
-  await navigator.clipboard.writeText(url);
-  showToast('Pairing URL copied.');
+  try {
+    await copyText(url);
+    showToast('Pairing URL copied.');
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 document.getElementById('wg-init-form').addEventListener('submit', async (e) => {
@@ -938,8 +983,12 @@ document.getElementById('wol-add-form').addEventListener('submit', async (e) => 
 });
 
 document.getElementById('artifact-copy-btn').addEventListener('click', async () => {
-  await navigator.clipboard.writeText(document.getElementById('artifact-pre').textContent);
-  showToast('Copied to clipboard.');
+  try {
+    await copyText(document.getElementById('artifact-pre').textContent);
+    showToast('Copied to clipboard.');
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -1358,6 +1407,7 @@ document.getElementById('cipher-chat-form').addEventListener('submit', async (e)
   try {
     const res = await api('/api/v1/cipher/chat', {
       method: 'POST',
+      timeoutMs: 120000,
       body: JSON.stringify({
         message: msg,
         model: document.getElementById('cipher-chat-model').value || null,
@@ -1415,15 +1465,26 @@ async function bootstrap() {
   await loadMeta();
   const pairedFromHash = await handleHashPairing();
   if (!pairedFromHash) {
-    const auth = await fetch('/api/v1/auth/status', { credentials: 'same-origin' }).then((r) => r.json());
-    state.authenticated = Boolean(auth.authenticated);
-    updateAuthButton();
-    if (state.authenticated) {
-      await refreshAll();
-    } else {
+    try {
+      const authRes = await fetchWithTimeout('/api/v1/auth/status', {}, 6000);
+      const auth = await authRes.json().catch(() => ({}));
+      state.authenticated = Boolean(auth.authenticated);
+      updateAuthButton();
+      if (state.authenticated) {
+        await refreshAll();
+      } else {
+        openAuthDialog();
+      }
+    } catch (err) {
+      updateAuthButton();
       openAuthDialog();
+      document.getElementById('auth-error').textContent = err.message || 'Unable to reach Strain server.';
     }
   }
 }
 
-bootstrap().catch((err) => showToast(err.message));
+bootstrap().catch((err) => {
+  openAuthDialog();
+  document.getElementById('auth-error').textContent = err.message;
+  showToast(err.message);
+});

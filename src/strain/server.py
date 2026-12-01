@@ -1299,7 +1299,7 @@ def create_app(
                 "connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; "
                 "frame-ancestors 'none'; form-action 'self'; manifest-src 'self'; worker-src 'self'",
             )
-            if tls_enabled:
+            if tls_enabled and os.environ.get("STRAIN_ENABLE_HSTS") == "1":
                 resp.headers.setdefault("Strict-Transport-Security", "max-age=300; includeSubDomains")
             if path.startswith("/api/"):
                 resp.headers.setdefault("X-Strain-API-Version", API_VERSION)

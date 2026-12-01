@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -61,6 +63,7 @@ provision_app = typer.Typer(help="Inspect, diff, and export Arch Linux self-host
 wol_app = typer.Typer(help="Inspect wired NIC Wake-on-LAN status and send magic packets.")
 laptop_app = typer.Typer(help="Browse files, manage processes, and launch laptop apps safely.")
 cipher_app = typer.Typer(help="Control local CIPHER Jarvis engine and Antigravity verify loops.")
+service_app = typer.Typer(help="Manage persistent user-level systemd service for Strain + CIPHER.")
 
 app.add_typer(mobile_app, name="mobile")
 app.add_typer(wg_app, name="wg")
@@ -71,6 +74,7 @@ app.add_typer(provision_app, name="provision")
 app.add_typer(wol_app, name="wol")
 app.add_typer(laptop_app, name="laptop")
 app.add_typer(cipher_app, name="cipher")
+app.add_typer(service_app, name="service")
 
 console = Console()
 
@@ -857,6 +861,77 @@ def cipher_loop(
     except Exception as exc:
         console.print(f"[red]Error:[/red] {exc}")
         raise typer.Exit(code=1) from exc
+
+
+def _service_unit_path() -> Path:
+    return Path.home() / ".config" / "systemd" / "user" / "strain.service"
+
+
+def _render_user_service_unit(port: int = 8420, tls: bool = False, with_cipher: bool = True) -> str:
+    work_dir = Path(__file__).resolve().parents[2]
+    venv_py = work_dir / ".venv" / "bin" / "python"
+    py = str(venv_py) if venv_py.exists() else os.path.abspath(sys.executable)
+    flags = f"serve --bind 0.0.0.0 --allow-lan --port {port}"
+    if tls:
+        flags += " --tls"
+    if with_cipher:
+        flags += " --with-cipher"
+    return (
+        "[Unit]\n"
+        "Description=Strain Sovereign Mobile Workstation Control + CIPHER\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={work_dir}\n"
+        f'ExecStart="{py}" -m strain {flags}\n'
+        "Restart=on-failure\n"
+        "RestartSec=2\n"
+        "KillMode=control-group\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+@service_app.command("install")
+def service_install(
+    port: int = typer.Option(8420, "--port", help="HTTP/HTTPS + WebSocket listen port."),
+    tls: bool = typer.Option(False, "--tls/--no-tls", help="Use HTTPS (Note: plain HTTP pairs fastest in phone QR scanners over trusted Wi-Fi)."),
+    with_cipher: bool = typer.Option(True, "--with-cipher/--no-cipher", help="Also manage local CIPHER bridge."),
+    start_now: bool = typer.Option(True, "--start/--no-start", help="Enable and start service immediately."),
+) -> None:
+    """Install a persistent user-level systemd service so Strain survives session/terminal exits."""
+    unit_path = _service_unit_path()
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text(_render_user_service_unit(port=port, tls=tls, with_cipher=with_cipher), encoding="utf-8")
+    console.print(f"Wrote user service unit: [cyan]{unit_path}[/cyan]")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    if start_now:
+        subprocess.run(["systemctl", "--user", "reset-failed", "strain.service"], check=False)
+        subprocess.run(["systemctl", "--user", "enable", "--now", "strain.service"], check=True)
+        subprocess.run(["systemctl", "--user", "restart", "strain.service"], check=True)
+        console.print("[green]strain.service enabled and running in background.[/green]")
+
+
+@service_app.command("status")
+def service_status() -> None:
+    """Check user-level strain.service status."""
+    res = subprocess.run(["systemctl", "--user", "status", "strain.service", "--no-pager"], check=False)
+    raise typer.Exit(code=res.returncode)
+
+
+@service_app.command("restart")
+def service_restart() -> None:
+    """Restart user-level strain.service."""
+    subprocess.run(["systemctl", "--user", "restart", "strain.service"], check=True)
+    console.print("[green]Restarted strain.service.[/green]")
+
+
+@service_app.command("stop")
+def service_stop() -> None:
+    """Stop user-level strain.service."""
+    subprocess.run(["systemctl", "--user", "stop", "strain.service"], check=True)
+    console.print("Stopped strain.service.")
 
 
 def main() -> None:
