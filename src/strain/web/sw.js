@@ -1,9 +1,9 @@
-const CACHE_NAME = 'strain-pwa-v2-2-2';
+const CACHE_NAME = 'strain-pwa-v2-3-0';
 const APP_SHELL = [
   '/',
   '/manifest.webmanifest',
-  '/static/styles.css?v=2.2.2',
-  '/static/app.js?v=2.2.2',
+  '/static/styles.css?v=2.3.0',
+  '/static/app.js?v=2.3.0',
   '/static/icon-192.png',
   '/static/icon-512.png',
   '/static/icon.svg',
@@ -31,7 +31,12 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws/')) {
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/ws/') ||
+    url.pathname.includes('/api/') ||
+    url.pathname.includes('/ws/')
+  ) {
     return;
   }
 
@@ -42,7 +47,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (url.pathname === '/static/app.js' || url.pathname === '/static/styles.css') {
+  if (url.pathname.endsWith('/static/app.js') || url.pathname.endsWith('/static/styles.css')) {
     event.respondWith(
       fetch(request)
         .then((response) => {

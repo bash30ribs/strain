@@ -17,7 +17,8 @@ Together, **Strain** and **CIPHER** deliver a complete, self-hosted workstation 
 
 | Layer | Protection |
 |---|---|
-| **Network** | Zero Tailscale, zero third-party relays, zero external CDNs/fonts, zero analytics. CIPHER rejects non-loopback Ollama hosts (`CIPHER_OLLAMA_URL`); Strain rejects non-loopback CIPHER hosts (`STRAIN_CIPHER_URL`). |
+| **Network** | Zero external CDNs/fonts, zero analytics. CIPHER rejects non-loopback Ollama hosts (`CIPHER_OLLAMA_URL`); Strain rejects non-loopback CIPHER hosts (`STRAIN_CIPHER_URL`). Optional self-hosted Render relay uses outbound WebSocket tunneling with browser-to-PC **HKDF-SHA256 + AES-256-GCM** E2EE (`/api/v1/e2e/rpc` + E2EE `tmux` WebSockets), blocking plaintext private API/WS traffic over relay when `require_e2e_for_relay` is enabled. |
+| **Privacy Shield & Audit** | Per-feature kill switches (`camera_enabled`, `remote_unlock_enabled`, `files_read_enabled`, `files_write_enabled`, `clipboard_enabled`, `require_e2e_for_relay`) plus live verification (`strain privacy check`) and a `0600` local access audit log (`/api/v1/privacy/audit`) that records allowed/blocked sensitive calls without logging pairing tokens or file contents. |
 | **Authentication** | Cryptographic pairing tokens stored with `0600` permissions; HMAC-signed `HttpOnly`, `SameSite=Strict` cookies (`__Host-strain_session` under HTTPS); per-IP brute-force rate limiting; Fetch Metadata (`Sec-Fetch-Site`) blocking cross-site requests. |
 | **Filesystem Guardrails** | `/api/v1/laptop/*` stays strictly scoped to your home directory (`resolve_home_path`), blocks symlink escapes, flags and refuses access to `.env`, `~/.ssh/`, `~/.gnupg/`, `~/.local/state/strain/`, `~/.aws/`, `~/.kube/`, `.git/` writes, and private key extensions (`.pem`, `.key`, `.p12`, `.pfx`, `.kdbx`). |
 | **Workspace Guardrails** | Both Strain (`validate_workspace`) and CIPHER (`validate_project_workspace`) verify an explicit `.git` repository boundary (`git rev-parse --show-toplevel`) and reject `~` or `/` so agent automation never touches your home root accidentally. |
@@ -98,9 +99,10 @@ Once unlocked in the PWA, use the four streamlined mobile tabs:
 1. **Home**:
    - Live laptop vitals (`CPU Load`, `Memory`, `Battery`, `Audio` progress bars) and the top **Awake: On/Off** switch.
    - **Open Apps & Windows**: Lists active Hyprland desktop windows and background user apps with one-tap **Focus** and **Close** actions (`hyprctl closewindow` + process tree `SIGTERM`/`SIGKILL` verification).
-   - **Quick Controls**: One-tap `Mute / Unmute`, `Vol -`, `Vol +`, `Screenshot`, `Lock PC`, `Unlock PC`, app shortcuts (`Terminal`, `Browser`, `Antigravity`), and custom app/URL launcher.
+   - **Quick Controls**: One-tap `Mute / Unmute`, `Vol -`, `Vol +`, `Bright -`, `Bright +`, `Play / Pause`, `Next Track`, `Screenshot`, `Snap & View`, `Camera Peek`, `Lock PC`, `Unlock PC`, app shortcuts (`Terminal`, `Browser`, `Antigravity`), custom app/URL launcher, and **Clipboard Continuity** (`Copy from PC` / `Send to PC`).
    - **Quick Ask Jarvis**: Instant command bar + quick prompt chips wired to local CIPHER.
 2. **Files**:
+   - Switch between **Browse** and the **Screenshots Gallery** (`~/Pictures/Screenshots`). Upload files directly from mobile to the current folder, preview images inline via encrypted blob URLs, or download files byte-for-byte over direct or E2EE Relay.
    - Quick folder shortcuts (`Home`, `For Ide`, `Projects`, `Downloads`, `Documents`), accessible `<nav>` slash breadcrumbs, `Up`, `Refresh`, `Shell Here`, `Hidden` toggle, and folder creator.
    - Open non-secret UTF-8 files in the **File Preview & Atomic Editor** modal to inspect or save changes.
 3. **Jarvis & AI**:
@@ -108,7 +110,7 @@ Once unlocked in the PWA, use the four streamlined mobile tabs:
    - Launch and monitor **Antigravity ↔ CIPHER Verify Loops** (optional test command & loopback HTTP launch probe).
    - Expand **Developer Console** for Git workspace registration, persistent `tmux` WebSocket streaming (`strain-ws-v1`), `agy -p`, and `git diff` + selective revert.
 4. **System**:
-   - Switch `Auto`, `Wi-Fi`, and `Cellular WG` QR pairing codes, enable USB ADB reverse, configure self-hosted WireGuard peers, inspect/end background processes & systemd user services, view host diagnostics, and send Wake-on-LAN packets.
+   - Switch `Auto`, `Remote Relay`, `Wi-Fi`, and `Cellular WG` QR pairing codes, configure **Cross-Network Relay (Render)**, manage **Privacy Shield & Live Audit**, submit/review **User Feedback (Keep / Change)**, enable USB ADB reverse, configure self-hosted WireGuard peers, inspect/end background processes & systemd user services, view host diagnostics, and send Wake-on-LAN packets.
 
 ---
 
@@ -117,7 +119,11 @@ Once unlocked in the PWA, use the four streamlined mobile tabs:
 ```bash
 strain status | doctor | version | token [--rotate]
 strain service install [--port 8420] [--no-tls|--tls] [--with-cipher] | status | restart | stop
-strain serve [--bind 127.0.0.1|lan|wg|0.0.0.0] [--port 8420] [--allow-lan] [--tls] [--qr] [--with-cipher]
+strain serve [--bind 127.0.0.1|lan|wg|0.0.0.0] [--port 8420] [--allow-lan] [--tls] [--qr] [--with-cipher] [--relay URL]
+strain relay connect <url> [--secret SECRET] [--rotate-device] | status | pair | disable
+strain relay-server [--host 0.0.0.0] [--port 8080] [--secret SECRET]
+strain privacy status | check [--json] | set [--camera|--no-camera] [--unlock|--no-unlock] [--files-read|--no-files-read] [--files-write|--no-files-write] [--clipboard|--no-clipboard] [--e2e-relay|--no-e2e-relay]
+strain feedback list | add --keep "..." --change "..." [--category FEATURE] [--rating 5]
 strain mobile pair [--host ...] [--tls] | adb [--port 8420] [--serial ...] [--tls]
 strain wg init --endpoint <host> | add-peer <name> | list | qr <name> | show-server | remove-peer <name>
 strain tls init [--force]

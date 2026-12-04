@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: strain-relay
+    runtime: python
+    plan: free
+    healthCheckPath: /healthz
+    buildCommand: pip install --no-cache-dir -r requirements-relay.txt && pip install --no-cache-dir --no-deps .
+    startCommand: uvicorn strain.relay:render_app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: STRAIN_RELAY_SECRET
+        generateValue: true

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import shlex
@@ -27,6 +28,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from strain import API_VERSION, MIN_MOBILE_VERSION, WS_PROTOCOL, __version__
+from strain.camera import CameraError, capture_snapshot, list_cameras
 from strain.cipher_bridge import CipherBridge, CipherPrivacyError, CipherUnavailableError
 from strain.config import StateStore, WolTarget, utc_now_iso
 from strain.crypto_net import (
@@ -37,25 +39,42 @@ from strain.crypto_net import (
     render_qr_svg,
     render_wireguard_peer_conf,
 )
+from strain.e2ee import (
+    E2EE_DEFAULT_AAD,
+    E2EEError,
+    ReplayGuard,
+    b64_decode,
+    b64_encode,
+    decrypt_envelope,
+    derive_e2e_key,
+    encrypt_envelope,
+)
 from strain.laptop import (
     LaptopPathError,
     LaptopPermissionError,
     close_window_or_app,
     create_directory,
     focus_window,
+    get_clipboard_text,
     launch_app_or_url,
     list_directory,
     list_processes,
     list_running_apps,
+    list_screenshots,
     list_user_services,
     open_terminal_in_dir,
     quick_control,
     read_file_preview,
+    resolve_download_file,
+    run_privacy_self_check,
+    save_uploaded_file,
+    set_clipboard_text,
     terminate_process,
     write_text_file,
 )
 from strain.probe import HostReport, default_runner, probe_agy, probe_host
 from strain.provision import ProvisionOptions, build_artifacts, diff_artifact
+from strain.relay import RelayTunnelClient, asgi_dispatch_http
 from strain.sessions import (
     InhibitHandle,
     WorkspaceGuardError,
@@ -230,6 +249,48 @@ class QuickControlPayload(BaseModel):
     action: str = Field(min_length=1, max_length=32)
 
 
+class FileUploadPayload(BaseModel):
+    dir: str | None = None
+    filename: str = Field(min_length=1, max_length=255)
+    content_b64: str = ""
+
+
+class ClipboardPayload(BaseModel):
+    text: str = Field(max_length=262144)
+
+
+class PrivacyPolicyPayload(BaseModel):
+    camera_enabled: bool | None = None
+    remote_unlock_enabled: bool | None = None
+    files_read_enabled: bool | None = None
+    files_write_enabled: bool | None = None
+    clipboard_enabled: bool | None = None
+    require_e2e_for_relay: bool | None = None
+    camera_notify: bool | None = None
+
+
+class RelayConfigPayload(BaseModel):
+    relay_url: str = ""
+    enabled: bool = True
+    shared_secret: str | None = None
+    rotate_device: bool = False
+
+
+class FeedbackCreatePayload(BaseModel):
+    category: str = Field(default="feature", max_length=32)
+    rating: int = Field(default=5, ge=1, le=5)
+    keep_notes: str = Field(default="", max_length=4000)
+    change_notes: str = Field(default="", max_length=4000)
+
+
+class E2EEnvelopePayload(BaseModel):
+    v: int = 1
+    alg: str = "A256GCM"
+    nonce: str = Field(min_length=1)
+    ct: str = Field(min_length=1)
+    aad: str = E2EE_DEFAULT_AAD
+
+
 class CipherChatPayload(BaseModel):
     message: str = Field(min_length=1)
     model: str | None = None
@@ -297,6 +358,8 @@ def _extract_bearer(header: str | None) -> str | None:
 
 
 def _is_authenticated(request: Request, store: StateStore) -> bool:
+    if bool(request.scope.get("strain_e2e_verified")):
+        return True
     bearer = _extract_bearer(request.headers.get("authorization"))
     if bearer and store.verify_token(bearer):
         return True
@@ -304,6 +367,19 @@ def _is_authenticated(request: Request, store: StateStore) -> bool:
         if store.verify_session_cookie(request.cookies.get(name)):
             return True
     return False
+
+
+def _transport_mode(request: Request | WebSocket) -> tuple[str, bool]:
+    from_relay = bool(request.scope.get("strain_from_relay"))
+    e2e_ok = bool(request.scope.get("strain_e2e_verified"))
+    return ("relay" if from_relay else "direct"), e2e_ok
+
+
+def _client_rate_key(request: Request) -> str:
+    if request.scope.get("strain_from_relay"):
+        xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+        return f"relay:{xff or 'unknown'}"
+    return request.client.host if request.client else "unknown"
 
 
 def _ws_has_valid_auth(ws: WebSocket, store: StateStore) -> bool:
@@ -351,16 +427,27 @@ def create_app(
     tls_enabled: bool = False,
     listen_port: int = 8420,
     cipher_bridge: CipherBridge | None = None,
+    enable_relay_client: bool = True,
 ) -> Starlette:
     """Create configured Starlette application for Strain Mobile PWA & v1 API."""
     store = state_store or StateStore()
     store.get_or_create_token()
     rate_limiter = LoginRateLimiter()
+    replay_guard = ReplayGuard()
     bridge = cipher_bridge or CipherBridge(log_dir=store.state_dir)
 
     @asynccontextmanager
     async def lifespan(app_inst: Starlette):
+        relay_client: RelayTunnelClient | None = getattr(app_inst.state, "relay_client", None)
+        if (
+            relay_client is not None
+            and enable_relay_client
+            and os.environ.get("STRAIN_DISABLE_RELAY_CLIENT") != "1"
+        ):
+            relay_client.start()
         yield
+        if relay_client is not None:
+            await relay_client.stop()
         app_inst.state.inhibit.stop()
         await asyncio.to_thread(bridge.stop_local)
         for task in list(app_inst.state.agy_tasks):
@@ -395,23 +482,34 @@ def create_app(
         return _ok_json({"server_version": __version__, "ws_protocol": WS_PROTOCOL})
 
     async def api_v1_meta(request: Request) -> JSONResponse:
+        priv = store.get_privacy()
+        relay_cfg = store.get_relay()
+        relay_client: RelayTunnelClient | None = getattr(request.app.state, "relay_client", None)
         return _ok_json(
             {
                 "server_version": __version__,
                 "min_mobile_version": MIN_MOBILE_VERSION,
                 "ws_protocol": WS_PROTOCOL,
                 "tls_enabled": tls_enabled,
-                "auth_modes": ["cookie", "bearer"],
+                "auth_modes": ["cookie", "bearer", "e2e-aesgcm"],
                 "capabilities": [
                     "pwa",
                     "qr-pairing",
                     "wireguard",
                     "adb-reverse",
+                    "render-relay",
+                    "e2e-aesgcm",
                     "tmux-ws",
                     "agy-cli",
                     "git-diff",
                     "wol",
                     "laptop-files",
+                    "file-transfer",
+                    "screenshots",
+                    "clipboard-sync",
+                    "camera-peek",
+                    "privacy-shield",
+                    "feedback",
                     "laptop-processes",
                     "cipher-jarvis",
                     "cipher-verify-loop",
@@ -420,6 +518,9 @@ def create_app(
                     "third_party_cloud": False,
                     "telemetry": False,
                     "external_assets": False,
+                    "e2e_over_relay": priv.require_e2e_for_relay,
+                    "relay_enabled": relay_cfg.enabled,
+                    "relay_connected": bool(relay_client and relay_client.connected),
                 },
             }
         )
@@ -435,7 +536,107 @@ def create_app(
         )
 
     async def api_auth_status(request: Request) -> JSONResponse:
-        return _ok_json({"authenticated": _is_authenticated(request, store)})
+        transport, e2e_used = _transport_mode(request)
+        priv = store.get_privacy()
+        return _ok_json(
+            {
+                "authenticated": _is_authenticated(request, store),
+                "transport": transport,
+                "relay": transport == "relay",
+                "e2e": e2e_used,
+                "e2e_required": transport == "relay" and priv.require_e2e_for_relay,
+            }
+        )
+
+    async def api_e2e_rpc(request: Request) -> JSONResponse:
+        transport, _ = _transport_mode(request)
+        client_key = _client_rate_key(request)
+        wait_secs = rate_limiter.retry_after(client_key)
+        if wait_secs > 0:
+            resp = _bad_request(f"Too many failed pairing attempts. Try again in {wait_secs}s.", status_code=429)
+            resp.headers["Retry-After"] = str(wait_secs)
+            return resp
+
+        try:
+            envelope = E2EEnvelopePayload.model_validate(await request.json())
+        except Exception as exc:
+            return _bad_request(f"Invalid E2EE envelope: {exc}", status_code=400)
+
+        e2e_key = derive_e2e_key(store.get_or_create_token())
+        try:
+            inner = decrypt_envelope(e2e_key, envelope.model_dump(), expected_aad=E2EE_DEFAULT_AAD)
+            replay_guard.check_and_record(envelope.nonce, inner.get("ts"))
+        except E2EEError as exc:
+            rate_limiter.record_failure(client_key)
+            store.append_audit(
+                action="e2e_rpc",
+                outcome="blocked",
+                transport=transport,
+                e2e=False,
+                detail=str(exc),
+            )
+            return _bad_request(str(exc), status_code=401)
+
+        rate_limiter.clear(client_key)
+
+        method = str(inner.get("method") or "GET").upper()
+        if method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+            return _bad_request("Unsupported inner HTTP method.", status_code=400)
+
+        raw_path = str(inner.get("path") or "")
+        if not raw_path.startswith("/api/") or raw_path == "/api/v1/e2e/rpc" or ".." in raw_path:
+            return _bad_request("Unsupported inner API path.", status_code=400)
+
+        query = str(inner.get("query") or "")
+        raw_headers = inner.get("headers") or []
+        inner_headers: list[tuple[str, str]] = []
+        if isinstance(raw_headers, list):
+            for pair in raw_headers:
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    hk = str(pair[0]).lower()
+                    if hk in {"content-type", "accept"}:
+                        inner_headers.append((hk, str(pair[1])))
+        elif isinstance(raw_headers, dict):
+            for hk, hv in raw_headers.items():
+                lhk = str(hk).lower()
+                if lhk in {"content-type", "accept"}:
+                    inner_headers.append((lhk, str(hv)))
+        host_header = request.headers.get("host") or "strain.local"
+        inner_headers.append(("host", host_header))
+
+        body_b64 = str(inner.get("body_b64") or "")
+        try:
+            inner_body = b64_decode(body_b64) if body_b64 else b""
+        except E2EEError as exc:
+            return _bad_request(str(exc), status_code=400)
+
+        scheme = "https" if (tls_enabled or request.url.scheme == "https") else "http"
+        status, resp_headers, resp_body = await asgi_dispatch_http(
+            request.app,
+            method=method,
+            path=raw_path,
+            query_string=query,
+            scheme=scheme,
+            headers=inner_headers,
+            body=inner_body,
+            extra_scope={
+                "strain_from_relay": bool(request.scope.get("strain_from_relay")),
+                "strain_e2e_verified": True,
+            },
+        )
+        safe_headers = [
+            [k, v]
+            for k, v in resp_headers
+            if k.lower() in {"content-type", "content-disposition", "x-camera-device", "retry-after", "x-strain-api-version"}
+        ]
+        out_payload = {
+            "id": inner.get("id"),
+            "ts": time.time(),
+            "status": status,
+            "headers": safe_headers,
+            "body_b64": b64_encode(resp_body) if resp_body else "",
+        }
+        return JSONResponse(encrypt_envelope(e2e_key, out_payload, aad=E2EE_DEFAULT_AAD), status_code=200)
 
     async def api_auth_login(request: Request) -> JSONResponse:
         client_ip = request.client.host if request.client else "unknown"
@@ -638,22 +839,54 @@ def create_app(
             await websocket.close(code=4403, reason="Origin forbidden")
             return
 
-        authenticated = _ws_has_valid_auth(websocket, store)
+        from_relay = bool(websocket.scope.get("strain_from_relay"))
+        require_e2e = store.get_privacy().require_e2e_for_relay
+        authenticated = _ws_has_valid_auth(websocket, store) and not (from_relay and require_e2e)
+        e2e_mode = False
+        e2e_key: bytes | None = None
+
         await websocket.accept()
 
         if not authenticated:
             try:
                 raw = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
                 msg = json.loads(raw)
-                if not isinstance(msg, dict) or msg.get("type") != "auth" or not store.verify_token(str(msg.get("token", ""))):
+                if not isinstance(msg, dict):
+                    await websocket.close(code=4401, reason="Unauthorized")
+                    return
+                mtype = msg.get("type")
+                if mtype == "auth_e2e":
+                    cand_key = derive_e2e_key(store.get_or_create_token())
+                    dec = decrypt_envelope(cand_key, msg, expected_aad=E2EE_DEFAULT_AAD)
+                    replay_guard.check_and_record(str(msg.get("nonce") or ""), dec.get("ts"))
+                    if dec.get("action") != "auth":
+                        await websocket.close(code=4401, reason="Unauthorized")
+                        return
+                    e2e_mode = True
+                    e2e_key = cand_key
+                elif mtype == "auth":
+                    if from_relay and require_e2e:
+                        await websocket.close(code=4403, reason="E2EE required over remote relay")
+                        return
+                    if not store.verify_token(str(msg.get("token", ""))):
+                        await websocket.close(code=4401, reason="Unauthorized")
+                        return
+                else:
                     await websocket.close(code=4401, reason="Unauthorized")
                     return
             except Exception:
                 await websocket.close(code=4401, reason="Unauthorized")
                 return
 
+        async def _send_ws(payload: dict[str, Any]) -> None:
+            if e2e_mode and e2e_key is not None:
+                env = encrypt_envelope(e2e_key, {**payload, "ts": time.time()}, aad=E2EE_DEFAULT_AAD)
+                await websocket.send_json({"type": "e2e", **env})
+            else:
+                await websocket.send_json(payload)
+
         name = websocket.path_params["name"]
-        await websocket.send_json({"type": "ready", "protocol": WS_PROTOCOL, "session": name})
+        await _send_ws({"type": "ready", "protocol": WS_PROTOCOL, "session": name, "e2e": e2e_mode})
         force_capture = asyncio.Event()
         force_capture.set()
 
@@ -667,8 +900,23 @@ def create_app(
                 if not isinstance(msg, dict):
                     continue
                 mtype = msg.get("type")
+                if mtype == "e2e":
+                    if not e2e_mode or e2e_key is None:
+                        continue
+                    try:
+                        dec = decrypt_envelope(e2e_key, msg, expected_aad=E2EE_DEFAULT_AAD)
+                        replay_guard.check_and_record(str(msg.get("nonce") or ""), dec.get("ts"))
+                    except E2EEError:
+                        await _send_ws({"type": "error", "detail": "Invalid E2EE frame"})
+                        continue
+                    msg = dec
+                    mtype = msg.get("type")
+                elif e2e_mode:
+                    # Reject unencrypted frames once WS session is bound to E2EE.
+                    continue
+
                 if mtype == "ping":
-                    await websocket.send_json({"type": "pong", "ts": time.time()})
+                    await _send_ws({"type": "pong", "ts": time.time()})
                 elif mtype == "capture":
                     force_capture.set()
                 elif mtype == "keys":
@@ -684,7 +932,7 @@ def create_app(
                             )
                             force_capture.set()
                         except Exception as exc:
-                            await websocket.send_json({"type": "error", "detail": str(exc)})
+                            await _send_ws({"type": "error", "detail": str(exc)})
 
         reader_task = asyncio.create_task(_reader())
         last_output: str | None = None
@@ -698,9 +946,9 @@ def create_app(
                     if output != last_output or force_capture.is_set():
                         force_capture.clear()
                         last_output = output
-                        await websocket.send_json({"type": "pane", "name": name, "output": output})
+                        await _send_ws({"type": "pane", "name": name, "output": output})
                 except Exception as exc:
-                    await websocket.send_json({"type": "error", "detail": str(exc)})
+                    await _send_ws({"type": "error", "detail": str(exc)})
                     break
                 try:
                     await asyncio.wait_for(force_capture.wait(), timeout=0.8)
@@ -853,9 +1101,22 @@ def create_app(
         wg_urls = [f"{scheme}://{ip}:{port}/#pair={tok}" for ip in wg_ips]
         adb_url = f"{scheme}://127.0.0.1:{port}/#pair={tok}"
 
-        preferred = (wg_urls[0] if wg_urls and report.wireguard.wg_ips else (lan_urls[0] if lan_urls else adb_url))
+        relay_cfg = store.get_relay()
+        remote_url = (
+            f"{relay_cfg.relay_url.rstrip('/')}/d/{relay_cfg.device_id}/#pair={tok}"
+            if relay_cfg.relay_url
+            else ""
+        )
+
+        preferred = (
+            remote_url
+            if (relay_cfg.enabled and remote_url)
+            else (wg_urls[0] if wg_urls and report.wireguard.wg_ips else (lan_urls[0] if lan_urls else adb_url))
+        )
         target = request.query_params.get("target", "auto")
-        if target == "wg" and wg_urls:
+        if target == "relay" and remote_url:
+            preferred = remote_url
+        elif target == "wg" and wg_urls:
             preferred = wg_urls[0]
         elif target == "lan" and lan_urls:
             preferred = lan_urls[0]
@@ -870,6 +1131,8 @@ def create_app(
                 "adb_url": adb_url,
                 "lan_urls": lan_urls,
                 "wg_urls": wg_urls,
+                "remote_url": remote_url,
+                "relay_enabled": relay_cfg.enabled,
                 "qr_svg": qr_svg,
                 "qr_error": qr_error,
                 "tls_enabled": tls_enabled,
@@ -1056,6 +1319,16 @@ def create_app(
     # ── Laptop Access (Host Explorer, Processes, Services, App Launch) ──
 
     async def api_laptop_fs(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().files_read_enabled:
+            store.append_audit(
+                action="files_list",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="File read disabled by privacy policy",
+            )
+            return _bad_request("File access disabled by Privacy Shield.", status_code=403)
         raw_path = request.query_params.get("path")
         include_hidden = request.query_params.get("hidden") in {"1", "true", "yes"}
         try:
@@ -1074,13 +1347,86 @@ def create_app(
             return _bad_request(str(exc), status_code=422)
 
     async def api_laptop_file_get(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().files_read_enabled:
+            store.append_audit(
+                action="file_read",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="File read disabled by privacy policy",
+            )
+            return _bad_request("File access disabled by Privacy Shield.", status_code=403)
         raw_path = request.query_params.get("path") or ""
         if not raw_path:
             return _bad_request("Missing query parameter `path`.", status_code=400)
         try:
             data = await asyncio.to_thread(read_file_preview, raw_path, home_dir=home_dir)
+            store.append_audit(
+                action="file_read",
+                outcome="allowed",
+                transport=transport,
+                e2e=e2e_used,
+                detail=Path(raw_path).name,
+            )
             return _ok_json(data)
         except LaptopPermissionError as exc:
+            store.append_audit(
+                action="file_read",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail=str(exc),
+            )
+            return _bad_request(str(exc), status_code=403)
+        except FileNotFoundError as exc:
+            return _bad_request(str(exc), status_code=404)
+        except LaptopPathError as exc:
+            return _bad_request(str(exc), status_code=422)
+
+    async def api_laptop_file_raw(request: Request) -> Response:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().files_read_enabled:
+            store.append_audit(
+                action="file_download",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="File download disabled by privacy policy",
+            )
+            return _bad_request("File access disabled by Privacy Shield.", status_code=403)
+        raw_path = request.query_params.get("path") or ""
+        if not raw_path:
+            return _bad_request("Missing query parameter `path`.", status_code=400)
+        as_download = request.query_params.get("download") in {"1", "true", "yes"}
+        try:
+            target, mime, _size = await asyncio.to_thread(resolve_download_file, raw_path, home_dir=home_dir)
+            content = await asyncio.to_thread(target.read_bytes)
+            store.append_audit(
+                action="file_download",
+                outcome="allowed",
+                transport=transport,
+                e2e=e2e_used,
+                detail=target.name,
+            )
+            disposition = "attachment" if as_download else "inline"
+            safe_name = target.name.replace('"', "")
+            return Response(
+                content=content,
+                media_type=mime,
+                headers={
+                    "Content-Disposition": f'{disposition}; filename="{safe_name}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+        except LaptopPermissionError as exc:
+            store.append_audit(
+                action="file_download",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail=str(exc),
+            )
             return _bad_request(str(exc), status_code=403)
         except FileNotFoundError as exc:
             return _bad_request(str(exc), status_code=404)
@@ -1088,18 +1434,162 @@ def create_app(
             return _bad_request(str(exc), status_code=422)
 
     async def api_laptop_file_write(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().files_write_enabled:
+            store.append_audit(
+                action="file_write",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="File write disabled by privacy policy",
+            )
+            return _bad_request("File writes disabled by Privacy Shield.", status_code=403)
         try:
             payload = FileWritePayload.model_validate(await request.json())
             data = await asyncio.to_thread(write_text_file, payload.path, payload.content, home_dir=home_dir)
+            store.append_audit(
+                action="file_write",
+                outcome="allowed",
+                transport=transport,
+                e2e=e2e_used,
+                detail=Path(payload.path).name,
+            )
             return _ok_json(data)
         except LaptopPermissionError as exc:
+            store.append_audit(
+                action="file_write",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail=str(exc),
+            )
             return _bad_request(str(exc), status_code=403)
         except FileNotFoundError as exc:
             return _bad_request(str(exc), status_code=404)
         except (LaptopPathError, ValueError) as exc:
             return _bad_request(str(exc), status_code=422)
 
+    async def api_laptop_upload(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().files_write_enabled:
+            store.append_audit(
+                action="file_upload",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="File upload disabled by privacy policy",
+            )
+            return _bad_request("File uploads disabled by Privacy Shield.", status_code=403)
+        try:
+            payload = FileUploadPayload.model_validate(await request.json())
+            raw_bytes = b64_decode(payload.content_b64) if payload.content_b64 else b""
+            data = await asyncio.to_thread(
+                save_uploaded_file,
+                payload.dir,
+                payload.filename,
+                raw_bytes,
+                home_dir=home_dir,
+            )
+            store.append_audit(
+                action="file_upload",
+                outcome="allowed",
+                transport=transport,
+                e2e=e2e_used,
+                detail=data["name"],
+            )
+            return _ok_json(data, status_code=201)
+        except E2EEError as exc:
+            return _bad_request(f"Invalid base64 upload payload: {exc}", status_code=400)
+        except LaptopPermissionError as exc:
+            store.append_audit(
+                action="file_upload",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail=str(exc),
+            )
+            return _bad_request(str(exc), status_code=403)
+        except (LaptopPathError, ValueError) as exc:
+            return _bad_request(str(exc), status_code=422)
+
+    async def api_laptop_screenshots(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().files_read_enabled:
+            store.append_audit(
+                action="screenshots_list",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="Screenshots disabled by privacy policy",
+            )
+            return _bad_request("File access disabled by Privacy Shield.", status_code=403)
+        try:
+            limit = int(request.query_params.get("limit") or "40")
+        except ValueError:
+            limit = 40
+        data = await asyncio.to_thread(list_screenshots, home_dir=home_dir, limit=limit)
+        return _ok_json(data)
+
+    async def api_laptop_clipboard_get(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().clipboard_enabled:
+            store.append_audit(
+                action="clipboard_read",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="Clipboard sync disabled by privacy policy",
+            )
+            return _bad_request("Clipboard sync disabled by Privacy Shield.", status_code=403)
+        try:
+            data = await asyncio.to_thread(get_clipboard_text)
+            store.append_audit(
+                action="clipboard_read",
+                outcome="allowed",
+                transport=transport,
+                e2e=e2e_used,
+                detail=f"{data.get('length', 0)} chars",
+            )
+            return _ok_json(data)
+        except RuntimeError as exc:
+            return _bad_request(str(exc), status_code=422)
+
+    async def api_laptop_clipboard_set(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().clipboard_enabled:
+            store.append_audit(
+                action="clipboard_write",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="Clipboard sync disabled by privacy policy",
+            )
+            return _bad_request("Clipboard sync disabled by Privacy Shield.", status_code=403)
+        try:
+            payload = ClipboardPayload.model_validate(await request.json())
+            data = await asyncio.to_thread(set_clipboard_text, payload.text)
+            store.append_audit(
+                action="clipboard_write",
+                outcome="allowed",
+                transport=transport,
+                e2e=e2e_used,
+                detail=f"{data.get('length', 0)} chars",
+            )
+            return _ok_json(data)
+        except Exception as exc:
+            return _bad_request(str(exc), status_code=422)
+
     async def api_laptop_mkdir(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().files_write_enabled:
+            store.append_audit(
+                action="mkdir",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="File modifications disabled by privacy policy",
+            )
+            return _bad_request("File modifications disabled by Privacy Shield.", status_code=403)
         try:
             payload = PathPayload.model_validate(await request.json())
             data = await asyncio.to_thread(create_directory, payload.path, home_dir=home_dir)
@@ -1194,14 +1684,220 @@ def create_app(
             return _bad_request(str(exc), status_code=422)
 
     async def api_laptop_quick(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
         try:
             payload = QuickControlPayload.model_validate(await request.json())
+            if payload.action == "unlock" and not store.get_privacy().remote_unlock_enabled:
+                store.append_audit(
+                    action="unlock",
+                    outcome="blocked",
+                    transport=transport,
+                    e2e=e2e_used,
+                    detail="Remote unlock disabled by privacy policy",
+                )
+                return _bad_request("Remote unlock disabled by Privacy Shield.", status_code=403)
             res = await asyncio.to_thread(quick_control, payload.action, home_dir=home_dir)
+            if payload.action in {"lock", "unlock", "screenshot"}:
+                store.append_audit(
+                    action=payload.action,
+                    outcome="allowed",
+                    transport=transport,
+                    e2e=e2e_used,
+                    detail=str(res.get("path") or payload.action),
+                )
             return _ok_json(res)
         except FileNotFoundError as exc:
             return _bad_request(str(exc), status_code=404)
         except (LaptopPathError, ValueError, RuntimeError) as exc:
             return _bad_request(str(exc), status_code=422)
+
+    # ── Camera Peek (On-Demand, Privacy-Gated) ──
+
+    async def api_camera_devices(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        if not store.get_privacy().camera_enabled:
+            store.append_audit(
+                action="camera_list",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="Camera disabled by privacy policy",
+            )
+            return _bad_request("Camera access disabled by Privacy Shield.", status_code=403)
+        devices = await asyncio.to_thread(list_cameras)
+        return _ok_json({"cameras": devices})
+
+    async def api_camera_snapshot(request: Request) -> Response:
+        transport, e2e_used = _transport_mode(request)
+        priv = store.get_privacy()
+        if not priv.camera_enabled:
+            store.append_audit(
+                action="camera_snapshot",
+                outcome="blocked",
+                transport=transport,
+                e2e=e2e_used,
+                detail="Camera disabled by privacy policy",
+            )
+            return _bad_request("Camera access disabled by Privacy Shield.", status_code=403)
+        dev_param = request.query_params.get("device") or None
+        try:
+            jpeg_bytes, chosen_dev = await asyncio.to_thread(capture_snapshot, dev_param)
+            store.append_audit(
+                action="camera_snapshot",
+                outcome="allowed",
+                transport=transport,
+                e2e=e2e_used,
+                detail=f"{chosen_dev} ({len(jpeg_bytes)} bytes)",
+            )
+            return Response(
+                content=jpeg_bytes,
+                media_type="image/jpeg",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Camera-Device": chosen_dev,
+                },
+            )
+        except CameraError as exc:
+            store.append_audit(
+                action="camera_snapshot",
+                outcome="error",
+                transport=transport,
+                e2e=e2e_used,
+                detail=str(exc),
+            )
+            return _bad_request(str(exc), status_code=503)
+
+    # ── Privacy Shield, Live Verification & Access Audit ──
+
+    async def api_privacy_status(request: Request) -> JSONResponse:
+        relay_client: RelayTunnelClient | None = getattr(request.app.state, "relay_client", None)
+        report = await asyncio.to_thread(
+            run_privacy_self_check,
+            store,
+            home_dir=home_dir,
+            relay_connected=bool(relay_client and relay_client.connected),
+        )
+        return _ok_json(report)
+
+    async def api_privacy_policy_update(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        try:
+            payload = PrivacyPolicyPayload.model_validate(await request.json())
+        except Exception as exc:
+            return _bad_request(f"Invalid privacy policy payload: {exc}")
+        changes = {k: v for k, v in payload.model_dump().items() if v is not None}
+        policy = store.update_privacy(**changes)
+        store.append_audit(
+            action="privacy_policy_update",
+            outcome="allowed",
+            transport=transport,
+            e2e=e2e_used,
+            detail=", ".join(f"{k}={v}" for k, v in changes.items()) or "no-op",
+        )
+        relay_client: RelayTunnelClient | None = getattr(request.app.state, "relay_client", None)
+        report = await asyncio.to_thread(
+            run_privacy_self_check,
+            store,
+            home_dir=home_dir,
+            relay_connected=bool(relay_client and relay_client.connected),
+        )
+        return _ok_json({"policy": policy.model_dump(), **report})
+
+    async def api_privacy_audit(request: Request) -> JSONResponse:
+        try:
+            limit = int(request.query_params.get("limit") or "60")
+        except ValueError:
+            limit = 60
+        return _ok_json({"audit": store.list_audit(limit=limit)})
+
+    # ── Cross-Network Render Relay Tunnel ──
+
+    async def api_relay_status(request: Request) -> JSONResponse:
+        relay_client: RelayTunnelClient | None = getattr(request.app.state, "relay_client", None)
+        if relay_client is None:
+            cfg = store.get_relay()
+            return _ok_json(
+                {
+                    "enabled": cfg.enabled,
+                    "connected": False,
+                    "relay_url": cfg.relay_url,
+                    "device_id": cfg.device_id,
+                    "remote_base_url": f"{cfg.relay_url.rstrip('/')}/d/{cfg.device_id}/" if cfg.relay_url else "",
+                    "last_error": "",
+                    "last_connected_at": "",
+                }
+            )
+        return _ok_json(relay_client.status_dict())
+
+    async def api_relay_config(request: Request) -> JSONResponse:
+        transport, e2e_used = _transport_mode(request)
+        try:
+            payload = RelayConfigPayload.model_validate(await request.json())
+            cfg = store.configure_relay(
+                relay_url=payload.relay_url,
+                enabled=payload.enabled,
+                shared_secret=payload.shared_secret,
+                rotate_device=payload.rotate_device,
+            )
+        except Exception as exc:
+            return _bad_request(f"Invalid relay config: {exc}")
+
+        relay_client: RelayTunnelClient | None = getattr(request.app.state, "relay_client", None)
+        if relay_client is not None:
+            relay_client.notify_config_changed()
+            if (
+                cfg.enabled
+                and enable_relay_client
+                and os.environ.get("STRAIN_DISABLE_RELAY_CLIENT") != "1"
+            ):
+                relay_client.start()
+
+        store.append_audit(
+            action="relay_config",
+            outcome="allowed",
+            transport=transport,
+            e2e=e2e_used,
+            detail=f"enabled={cfg.enabled}",
+        )
+        return _ok_json(
+            {
+                "enabled": cfg.enabled,
+                "relay_url": cfg.relay_url,
+                "device_id": cfg.device_id,
+                "remote_base_url": f"{cfg.relay_url.rstrip('/')}/d/{cfg.device_id}/" if cfg.relay_url else "",
+                "connected": bool(relay_client and relay_client.connected),
+            }
+        )
+
+    # ── User Feedback (Keep / Change Notes) ──
+
+    async def api_feedback_list(request: Request) -> JSONResponse:
+        try:
+            limit = int(request.query_params.get("limit") or "50")
+        except ValueError:
+            limit = 50
+        return _ok_json({"entries": store.list_feedback(limit=limit)})
+
+    async def api_feedback_create(request: Request) -> JSONResponse:
+        try:
+            payload = FeedbackCreatePayload.model_validate(await request.json())
+            entry = store.append_feedback(
+                category=payload.category,
+                rating=payload.rating,
+                keep_notes=payload.keep_notes,
+                change_notes=payload.change_notes,
+            )
+            return _ok_json({"entry": entry}, status_code=201)
+        except ValueError as exc:
+            return _bad_request(str(exc), status_code=422)
+        except Exception as exc:
+            return _bad_request(f"Invalid feedback payload: {exc}")
+
+    async def api_feedback_delete(request: Request) -> JSONResponse:
+        feedback_id = request.path_params["feedback_id"]
+        if not store.delete_feedback(feedback_id):
+            return _bad_request("Feedback entry not found.", status_code=404)
+        return _ok_json({"deleted": feedback_id})
 
     # ── CIPHER Integration Bridge (Local Jarvis + Antigravity Verify Loop) ──
 
@@ -1339,6 +2035,21 @@ def create_app(
             "/api/v1/auth/login",
             "/api/v1/auth/logout",
             "/api/v1/tls/ca.crt",
+            "/api/v1/e2e/rpc",
+        }
+
+        _RELAY_PLAINTEXT_ALLOWED = {
+            "/",
+            "/index.html",
+            "/manifest.webmanifest",
+            "/sw.js",
+            "/api/health",
+            "/api/v1/health",
+            "/api/v1/meta",
+            "/api/v1/auth/status",
+            "/api/v1/auth/logout",
+            "/api/v1/tls/ca.crt",
+            "/api/v1/e2e/rpc",
         }
 
         async def dispatch(self, request: Request, call_next):
@@ -1349,6 +2060,20 @@ def create_app(
             if site and site not in {"same-origin", "same-site", "none"}:
                 if not (site == "cross-site" and mode == "navigate" and request.method == "GET" and dest not in {"object", "embed"}):
                     return _bad_request("Cross-site request blocked by Fetch Metadata policy.", status_code=403)
+
+            from_relay = bool(request.scope.get("strain_from_relay"))
+            e2e_ok = bool(request.scope.get("strain_e2e_verified"))
+            if (
+                from_relay
+                and not e2e_ok
+                and path.startswith("/api/")
+                and path not in self._RELAY_PLAINTEXT_ALLOWED
+                and store.get_privacy().require_e2e_for_relay
+            ):
+                return _bad_request(
+                    "End-to-end encryption is required when accessing this workstation through the remote relay.",
+                    status_code=403,
+                )
 
             is_public = path in self._PUBLIC or path.startswith("/static/")
             if not is_public and path.startswith("/api/") and not _is_authenticated(request, store):
@@ -1392,6 +2117,7 @@ def create_app(
         Route("/api/v1/auth/status", api_auth_status),
         Route("/api/v1/auth/login", api_auth_login, methods=["POST"]),
         Route("/api/v1/auth/logout", api_auth_logout, methods=["POST"]),
+        Route("/api/v1/e2e/rpc", api_e2e_rpc, methods=["POST"]),
         Route("/api/v1/overview", api_overview),
         Route("/api/v1/projects", api_projects_list),
         Route("/api/v1/projects", api_projects_add, methods=["POST"]),
@@ -1423,7 +2149,22 @@ def create_app(
         Route("/api/v1/laptop/fs", api_laptop_fs),
         Route("/api/v1/laptop/file", api_laptop_file_get),
         Route("/api/v1/laptop/file", api_laptop_file_write, methods=["POST"]),
+        Route("/api/v1/laptop/file/raw", api_laptop_file_raw),
+        Route("/api/v1/laptop/upload", api_laptop_upload, methods=["POST"]),
+        Route("/api/v1/laptop/screenshots", api_laptop_screenshots),
+        Route("/api/v1/laptop/clipboard", api_laptop_clipboard_get),
+        Route("/api/v1/laptop/clipboard", api_laptop_clipboard_set, methods=["POST"]),
         Route("/api/v1/laptop/mkdir", api_laptop_mkdir, methods=["POST"]),
+        Route("/api/v1/camera/devices", api_camera_devices),
+        Route("/api/v1/camera/snapshot", api_camera_snapshot),
+        Route("/api/v1/privacy/status", api_privacy_status),
+        Route("/api/v1/privacy/policy", api_privacy_policy_update, methods=["POST"]),
+        Route("/api/v1/privacy/audit", api_privacy_audit),
+        Route("/api/v1/relay/status", api_relay_status),
+        Route("/api/v1/relay/config", api_relay_config, methods=["POST"]),
+        Route("/api/v1/feedback", api_feedback_list),
+        Route("/api/v1/feedback", api_feedback_create, methods=["POST"]),
+        Route("/api/v1/feedback/{feedback_id}", api_feedback_delete, methods=["DELETE"]),
         Route("/api/v1/laptop/terminal", api_laptop_terminal, methods=["POST"]),
         Route("/api/v1/laptop/processes", api_laptop_processes),
         Route("/api/v1/laptop/processes/kill", api_laptop_process_kill, methods=["POST"]),
@@ -1456,4 +2197,5 @@ def create_app(
     app.state.agy_jobs = {}
     app.state.agy_tasks = set()
     app.state.cipher = bridge
+    app.state.relay_client = RelayTunnelClient(app, store)
     return app

@@ -955,3 +955,80 @@ dialog::backdrop {
     padding: 0.45rem 0.35rem;
   }
 }
+
+/* Continuity: Media Preview, Camera Peek, Privacy Shield & Feedback */
+.media-frame {
+  display: grid;
+  place-items: center;
+  min-block-size: 200px;
+  padding: 0.5rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.media-img {
+  display: block;
+  max-inline-size: 100%;
+  max-block-size: 60dvh;
+  border-radius: 8px;
+  object-fit: contain;
+}
+
+.gallery-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+  gap: 0.75rem;
+}
+
+.gallery-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.7rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.gallery-thumb {
+  inline-size: 100%;
+  block-size: 120px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--bg);
+}
+
+.toggle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.9rem;
+}
+
+.toggle-row:last-child {
+  border-bottom: 0;
+}
+
+.pill.ok {
+  border-color: var(--accent);
+  color: var(--accent-soft, var(--accent));
+}
+
+.pill.warn {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+

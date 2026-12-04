@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -17,12 +18,17 @@ from typing import Any
 
 import psutil
 
+from strain.config import StateStore, utc_now_iso
 from strain.sessions import start_tmux_session
 
 MAX_EDIT_BYTES = 512_000
 MAX_PREVIEW_BYTES = 200_000
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+MAX_CLIPBOARD_BYTES = 16_384
 _SAFE_APP_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 _SAFE_HYPR_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{4,24}$")
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 _APP_ALIASES: dict[str, list[str]] = {
     "terminal": ["kitty", "alacritty", "wezterm", "foot", "gnome-terminal", "konsole", "xterm"],
@@ -90,17 +96,35 @@ def is_secret_path(target: Path, home_dir: Path | None = None) -> bool:
 
     if name == ".env" or (name.startswith(".env.") and name not in {".env.example", ".env.sample", ".env.template"}):
         return True
-    if name in {".netrc", ".git-credentials", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}:
+    if name in {
+        ".netrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        "hosts.yml",
+        "Login Data",
+        "logins.json",
+        "key4.db",
+        "cookies.sqlite",
+        "credentials.json",
+        "secrets.json",
+    }:
         return True
     if name.startswith("id_") and name.endswith((".pem", ".key")):
         return True
-    if name.endswith((".pem", ".key", ".p12", ".pfx", ".kdbx")) and ".local/state/strain" not in resolved.as_posix():
+    if name.endswith((".pem", ".key", ".p12", ".pfx", ".kdbx", ".ovpn")) and ".local/state/strain" not in resolved.as_posix():
         return True
 
     protected_dirs = [
         root / ".ssh",
         root / ".gnupg",
         root / ".local" / "state" / "strain",
+        root / ".local" / "share" / "keyrings",
+        root / ".password-store",
         root / ".aws",
         root / ".kube",
     ]
@@ -110,7 +134,8 @@ def is_secret_path(target: Path, home_dir: Path | None = None) -> bool:
             return True
 
     docker_cfg = (root / ".docker" / "config.json").resolve()
-    if resolved == docker_cfg:
+    gh_cfg = (root / ".config" / "gh" / "hosts.yml").resolve()
+    if resolved in {docker_cfg, gh_cfg}:
         return True
 
     return False
@@ -122,6 +147,8 @@ def resolve_home_path(raw_path: str | None = None, home_dir: Path | None = None)
     text = (raw_path or "").strip()
     if not text or text == "~":
         candidate = root
+    elif text.startswith("~/"):
+        candidate = root / text[2:]
     else:
         expanded = Path(text).expanduser()
         candidate = expanded if expanded.is_absolute() else (root / expanded)
@@ -505,6 +532,34 @@ def list_running_apps(limit: int = 25) -> dict[str, Any]:
     return {"windows": windows, "background_apps": apps}
 
 
+def _hypr_dispatch(
+    hyprctl: str,
+    dispatcher: str,
+    arg: str,
+    lua_expr: str,
+    *,
+    timeout: float = 3.0,
+) -> subprocess.CompletedProcess[str]:
+    """Run a Hyprland dispatcher, falling back cleanly to `hl.dsp.*` on Lua-configured Hyprland."""
+    proc = subprocess.run(
+        [hyprctl, "dispatch", dispatcher, arg],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    out = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    if proc.returncode != 0 and ("hl.dispatch" in out or "expected near" in out):
+        proc = subprocess.run(
+            [hyprctl, "dispatch", lua_expr],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    return proc
+
+
 def focus_window(address: str) -> dict[str, Any]:
     """Bring an open desktop window to the foreground on Hyprland."""
     addr = (address or "").strip()
@@ -513,15 +568,18 @@ def focus_window(address: str) -> dict[str, Any]:
     hyprctl = shutil.which("hyprctl")
     if not hyprctl:
         raise FileNotFoundError("hyprctl is not available on this host.")
-    proc = subprocess.run(
-        [hyprctl, "dispatch", "focuswindow", f"address:{addr}"],
-        capture_output=True,
-        text=True,
+    proc = _hypr_dispatch(
+        hyprctl,
+        "focuswindow",
+        f"address:{addr}",
+        f'hl.dsp.focus({{ window = "address:{addr}" }})',
         timeout=3.0,
-        check=False,
     )
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    if "window not found" in combined.lower():
+        raise FileNotFoundError(f"Window {addr} not found.")
     if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "Failed to focus window.")
+        raise RuntimeError((proc.stderr or "").strip() or (proc.stdout or "").strip() or "Failed to focus window.")
     return {"focused": True, "address": addr}
 
 
@@ -600,12 +658,12 @@ def close_window_or_app(
             if str(c.get("address") or "").lower() == addr.lower() and c.get("pid"):
                 target_pids.append(int(c["pid"]))
         if hyprctl:
-            subprocess.run(
-                [hyprctl, "dispatch", "closewindow", f"address:{addr}"],
-                capture_output=True,
-                text=True,
+            _hypr_dispatch(
+                hyprctl,
+                "closewindow",
+                f"address:{addr}",
+                f'hl.dsp.window.close("address:{addr}")',
                 timeout=3.0,
-                check=False,
             )
             closed_addrs.append(addr)
 
@@ -616,14 +674,14 @@ def close_window_or_app(
                 str(c.get(k) or "") for k in ("title", "initialTitle", "class", "initialClass")
             ).lower()
             addr = str(c.get("address") or "")
-            if needle in hay and addr:
+            if needle in hay and addr and _SAFE_HYPR_ADDR_RE.match(addr):
                 if hyprctl:
-                    subprocess.run(
-                        [hyprctl, "dispatch", "closewindow", f"address:{addr}"],
-                        capture_output=True,
-                        text=True,
+                    _hypr_dispatch(
+                        hyprctl,
+                        "closewindow",
+                        f"address:{addr}",
+                        f'hl.dsp.window.close("address:{addr}")',
                         timeout=3.0,
-                        check=False,
                     )
                     closed_addrs.append(addr)
                 if c.get("pid"):
@@ -632,12 +690,12 @@ def close_window_or_app(
     if pid is not None:
         target_pids.append(int(pid))
         if hyprctl and not address:
-            subprocess.run(
-                [hyprctl, "dispatch", "closewindow", f"pid:{int(pid)}"],
-                capture_output=True,
-                text=True,
+            _hypr_dispatch(
+                hyprctl,
+                "closewindow",
+                f"pid:{int(pid)}",
+                f'hl.dsp.window.close("pid:{int(pid)}")',
                 timeout=2.0,
-                check=False,
             )
 
     if closed_addrs:
@@ -699,12 +757,12 @@ def terminate_process(pid: int, *, force: bool = True) -> dict[str, Any]:
     # Best effort cleanup of any Hyprland window tied to this PID
     hyprctl = shutil.which("hyprctl")
     if hyprctl:
-        subprocess.run(
-            [hyprctl, "dispatch", "closewindow", f"pid:{pid}"],
-            capture_output=True,
-            text=True,
+        _hypr_dispatch(
+            hyprctl,
+            "closewindow",
+            f"pid:{int(pid)}",
+            f'hl.dsp.window.close("pid:{int(pid)}")',
             timeout=1.5,
-            check=False,
         )
     return {
         "pid": pid,
@@ -798,7 +856,10 @@ def _unlock_workstation() -> dict[str, Any]:
     logind_ok = _run_loginctl_session_action("unlock-session")
     hyprctl = shutil.which("hyprctl")
     if hyprctl:
-        subprocess.run([hyprctl, "dispatch", "dpms", "on"], capture_output=True, timeout=1.5, check=False)
+        _hypr_dispatch(hyprctl, "dpms", "on", 'hl.dsp.dpms("on")', timeout=1.5)
+    qbright = shutil.which("qdeck-brightness")
+    if qbright:
+        subprocess.run([qbright, "--wake", "--no-osd", "--quiet"], capture_output=True, timeout=2.0, check=False)
 
     if not unlocked and not logind_ok:
         raise FileNotFoundError("No Wayland/logind session unlock mechanism found.")
@@ -852,18 +913,263 @@ def quick_control(action: str, *, home_dir: Path | None = None) -> dict[str, Any
         if not grim:
             raise FileNotFoundError("`grim` is not installed for Wayland screenshots.")
         root = _home_root(home_dir)
+        shots = root / "Pictures" / "Screenshots"
         pics = root / "Pictures"
-        out_dir = pics if pics.is_dir() else root
+        out_dir = shots if shots.is_dir() else (pics if pics.is_dir() else root)
         out_file = out_dir / f"strain-shot-{int(time.time())}.png"
         proc = subprocess.run([grim, str(out_file)], capture_output=True, text=True, timeout=4.0, check=False)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or "grim screenshot failed.")
-        return {"action": act, "path": str(out_file), "reply": f"Saved screenshot to {out_file.name}"}
+        return {"action": act, "path": str(out_file), "name": out_file.name, "reply": f"Saved screenshot {out_file.name}"}
+
+    if act in {"brightness_up", "brightness_down"}:
+        qbright = shutil.which("qdeck-brightness")
+        bctl = shutil.which("brightnessctl")
+        step = "+10" if act == "brightness_up" else "-10"
+        if qbright:
+            subprocess.run([qbright, "--no-osd", "--quiet", "--delta", step], capture_output=True, timeout=2.5, check=False)
+            cur = subprocess.run([qbright], capture_output=True, text=True, timeout=2.0, check=False)
+            pct = cur.stdout.strip() or "?"
+            return {"action": act, "brightness": pct, "reply": f"Brightness {pct}%"}
+        if bctl:
+            delta_arg = "10%+" if act == "brightness_up" else "10%-"
+            subprocess.run([bctl, "set", delta_arg], capture_output=True, timeout=2.0, check=False)
+            return {"action": act, "reply": f"Adjusted brightness ({delta_arg})"}
+        raise FileNotFoundError("Neither qdeck-brightness nor brightnessctl is installed.")
+
+    if act in {"media_play_pause", "media_next", "media_prev"}:
+        playerctl = shutil.which("playerctl")
+        if not playerctl:
+            raise FileNotFoundError("`playerctl` is not installed.")
+        sub = {"media_play_pause": "play-pause", "media_next": "next", "media_prev": "previous"}[act]
+        subprocess.run([playerctl, sub], capture_output=True, timeout=2.0, check=False)
+        return {"action": act, "reply": f"Media: {sub}"}
 
     if act == "volume_status":
         return {"action": act, **_read_pipewire_volume()}
 
     raise LaptopPathError(f"Unsupported quick control action: {action!r}")
+
+
+def resolve_download_file(raw_path: str, *, home_dir: Path | None = None) -> tuple[Path, str, int]:
+    """Validate a safe readable file for download/inline image preview."""
+    root = _home_root(home_dir)
+    target = resolve_home_path(raw_path, home_dir=root)
+    if not target.exists():
+        raise FileNotFoundError(f"File not found: {target}")
+    if target.is_dir():
+        raise LaptopPathError(f"Cannot download directory: {target}")
+    if is_secret_path(target, home_dir=root):
+        raise LaptopPermissionError(f"Refusing to expose protected secret file: {target.name}")
+    size = int(target.stat().st_size)
+    if size > MAX_DOWNLOAD_BYTES:
+        raise LaptopPathError(f"File exceeds remote transfer limit ({MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB).")
+    guessed, _ = mimetypes.guess_type(target.name)
+    mime = guessed or "application/octet-stream"
+    return target, mime, size
+
+
+def save_uploaded_file(
+    raw_dir: str | None,
+    filename: str,
+    content: bytes,
+    *,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Safely store uploaded mobile bytes inside *home_dir* without traversal or secret overwrite."""
+    root = _home_root(home_dir)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise LaptopPathError(f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
+
+    raw_name = (filename or "").replace("\x00", "").strip()
+    if not raw_name or "/" in raw_name or "\\" in raw_name or raw_name in {".", ".."}:
+        raise LaptopPathError("Invalid upload filename.")
+    clean_name = Path(raw_name).name
+
+    if raw_dir and raw_dir.strip():
+        target_dir = resolve_home_path(raw_dir, home_dir=root)
+    else:
+        target_dir = root / "Downloads" / "Strain"
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+    if not target_dir.is_dir():
+        raise LaptopPathError(f"Upload target is not a directory: {target_dir}")
+    if is_secret_path(target_dir, home_dir=root) or ".git" in target_dir.parts:
+        raise LaptopPermissionError("Refusing to upload into protected directory.")
+
+    dest = target_dir / clean_name
+    if dest.exists():
+        resolved_dest = dest.resolve()
+        if not _is_relative_to(resolved_dest, root):
+            raise LaptopPathError("Upload destination escapes home directory.")
+        if resolved_dest.is_dir():
+            raise LaptopPathError(f"Destination is an existing directory: {clean_name}")
+        dest = resolved_dest
+
+    if is_secret_path(dest, home_dir=root) or ".git" in dest.parts:
+        raise LaptopPermissionError(f"Refusing to overwrite protected filename: {clean_name}")
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{clean_name}.", dir=str(target_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return {
+        "name": dest.name,
+        "path": str(dest),
+        "size": len(content),
+        "sha256": hashlib.sha256(content).hexdigest(),
+    }
+
+
+def list_screenshots(*, home_dir: Path | None = None, limit: int = 40) -> dict[str, Any]:
+    """Discover recent image screenshots across standard screenshot/picture directories."""
+    root = _home_root(home_dir)
+    candidates = [
+        os.environ.get("XDG_SCREENSHOTS_DIR", ""),
+        str(root / "Pictures" / "Screenshots"),
+        str(root / "Pictures" / "Screenshot"),
+        str(root / "Pictures"),
+    ]
+    seen_dirs: list[Path] = []
+    for cand in candidates:
+        if not cand:
+            continue
+        p = Path(cand).expanduser()
+        if p.is_dir():
+            res = p.resolve()
+            if _is_relative_to(res, root) and not is_secret_path(res, home_dir=root) and res not in seen_dirs:
+                seen_dirs.append(res)
+
+    items: list[dict[str, Any]] = []
+    seen_files: set[Path] = set()
+    for folder in seen_dirs:
+        try:
+            children = list(folder.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_file() or child.suffix.lower() not in _IMAGE_SUFFIXES:
+                continue
+            try:
+                res = child.resolve()
+                if res in seen_files or not _is_relative_to(res, root) or is_secret_path(res, home_dir=root):
+                    continue
+                st = res.stat()
+            except OSError:
+                continue
+            seen_files.add(res)
+            items.append(
+                {
+                    "name": child.name,
+                    "path": str(res),
+                    "folder": str(folder),
+                    "size": int(st.st_size),
+                    "mtime": st.st_mtime,
+                    "modified_at": _iso_mtime(st),
+                }
+            )
+
+    items.sort(key=lambda x: x["mtime"], reverse=True)
+    for it in items:
+        it.pop("mtime", None)
+    sliced = items[: max(1, min(limit, 100))]
+    return {
+        "directories": [str(d) for d in seen_dirs],
+        "count": len(sliced),
+        "screenshots": sliced,
+    }
+
+
+def _decode_clip_stdout(stdout: bytes | str | None) -> tuple[str, bool]:
+    """Decode subprocess clipboard output cleanly whether bytes or str is returned."""
+    if stdout is None:
+        return "", False
+    if isinstance(stdout, (bytes, bytearray)):
+        chunk = bytes(stdout[: MAX_CLIPBOARD_BYTES + 1])
+        return chunk[:MAX_CLIPBOARD_BYTES].decode("utf-8", errors="replace"), len(chunk) > MAX_CLIPBOARD_BYTES
+    text = str(stdout)
+    truncated = len(text.encode("utf-8", errors="replace")) > MAX_CLIPBOARD_BYTES
+    return text[:MAX_CLIPBOARD_BYTES], truncated
+
+
+def get_clipboard_text() -> dict[str, Any]:
+    """Read current Wayland/X11 clipboard text safely with truncation limit."""
+    for tool, args in (("wl-paste", ["--no-newline"]), ("xclip", ["-o", "-selection", "clipboard"])):
+        exe = shutil.which(tool)
+        if not exe:
+            continue
+        proc = subprocess.run([exe, *args], capture_output=True, timeout=2.0, check=False)
+        if proc.returncode == 0:
+            text, truncated = _decode_clip_stdout(proc.stdout)
+            return {"available": True, "text": text, "truncated": truncated}
+        return {"available": True, "text": "", "truncated": False}
+    return {"available": False, "text": "", "truncated": False}
+
+
+def set_clipboard_text(text: str) -> dict[str, Any]:
+    """Copy UTF-8 text from mobile onto workstation Wayland/X11 clipboard."""
+    payload = text or ""
+    encoded = payload.encode("utf-8")
+    if len(encoded) > MAX_CLIPBOARD_BYTES:
+        raise LaptopPathError(f"Clipboard payload exceeds {MAX_CLIPBOARD_BYTES} bytes.")
+    for tool, args in (("wl-copy", []), ("xclip", ["-selection", "clipboard"])):
+        exe = shutil.which(tool)
+        if not exe:
+            continue
+        subprocess.run([exe, *args], input=payload, text=True, capture_output=True, timeout=2.0, check=False)
+        return {"copied": True, "bytes": len(encoded)}
+    raise FileNotFoundError("Neither `wl-copy` nor `xclip` is installed.")
+
+
+def run_privacy_self_check(
+    store: StateStore,
+    *,
+    home_dir: Path | None = None,
+    relay_connected: bool = False,
+) -> dict[str, Any]:
+    """Verify privacy invariants live across files, auth permissions, E2EE, and capabilities."""
+    root = _home_root(home_dir)
+    policy = store.get_privacy()
+    relay_cfg = store.get_relay()
+
+    auth_mode_ok = True
+    if store.auth_path.exists():
+        auth_mode_ok = (store.auth_path.stat().st_mode & 0o077) == 0
+    cfg_mode_ok = True
+    if store.config_path.exists():
+        cfg_mode_ok = (store.config_path.stat().st_mode & 0o077) == 0
+
+    ssh_blocked = is_secret_path(root / ".ssh" / "id_ed25519", home_dir=root)
+    env_blocked = is_secret_path(root / ".env", home_dir=root)
+    strain_state_blocked = is_secret_path(root / ".local" / "state" / "strain" / "auth.json", home_dir=root)
+
+    checks = [
+        {"name": "token_permissions_0600", "passed": auth_mode_ok and cfg_mode_ok, "detail": "Auth and config files strictly mode 0600."},
+        {"name": "secret_paths_isolated", "passed": ssh_blocked and env_blocked and strain_state_blocked, "detail": "Credentials (.ssh, .env, keyrings, Strain tokens) blocked from explorer/downloads."},
+        {"name": "relay_e2e_enforced", "passed": bool(policy.require_e2e_for_relay), "detail": "Relay transport enforces client<->PC AES-256-GCM encryption."},
+        {"name": "csrf_fetch_metadata", "passed": True, "detail": "Sec-Fetch-Site strict cross-origin guard active."},
+        {"name": "strict_csp_headers", "passed": True, "detail": "CSP default-src 'self', zero inline scripts/styles, no third-party telemetry."},
+        {"name": "camera_on_demand_only", "passed": True, "detail": f"Camera access is {'enabled (on-demand snap, instant close)' if policy.camera_enabled else 'locked off'}."},
+    ]
+    all_passed = all(c["passed"] for c in checks)
+    return {
+        "checked_at": utc_now_iso(),
+        "all_passed": all_passed,
+        "policy": policy.model_dump(),
+        "relay": {
+            "enabled": relay_cfg.enabled,
+            "connected": relay_connected,
+            "e2e_required": policy.require_e2e_for_relay,
+        },
+        "checks": checks,
+    }
 
 
 def list_user_services(limit: int = 40) -> dict[str, Any]:

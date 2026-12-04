@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/static/icon-192.png">
   <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
-  <link rel="stylesheet" href="/static/styles.css?v=2.2.2">
+  <link rel="stylesheet" href="/static/styles.css?v=2.3.0">
 </head>
 <body>
   <a href="#main-content" class="skip-link visually-hidden">Skip to content</a>
@@ -26,6 +26,7 @@
     </div>
 
     <div class="toolbar-actions">
+      <span class="pill" id="transport-pill">Direct</span>
       <button type="button" id="install-pwa-btn" class="btn secondary" hidden>Install</button>
       <button type="button" id="inhibit-btn" role="switch" aria-checked="false" class="switch-btn">
         <span class="switch-dot" aria-hidden="true"></span>
@@ -95,7 +96,13 @@
               <button type="button" class="btn secondary quick-act-btn" data-action="mute_toggle">Mute / Unmute</button>
               <button type="button" class="btn secondary quick-act-btn" data-action="vol_down">Vol -</button>
               <button type="button" class="btn secondary quick-act-btn" data-action="vol_up">Vol +</button>
+              <button type="button" class="btn secondary quick-act-btn" data-action="brightness_down">Bright -</button>
+              <button type="button" class="btn secondary quick-act-btn" data-action="brightness_up">Bright +</button>
+              <button type="button" class="btn secondary quick-act-btn" data-action="media_play_pause">Play / Pause</button>
+              <button type="button" class="btn secondary quick-act-btn" data-action="media_next">Next Track</button>
               <button type="button" class="btn secondary quick-act-btn" data-action="screenshot">Screenshot</button>
+              <button type="button" class="btn secondary" id="snap-view-btn">Snap &amp; View</button>
+              <button type="button" class="btn secondary" id="open-camera-btn">Camera Peek</button>
               <button type="button" class="btn secondary quick-act-btn" data-action="lock">Lock PC</button>
               <button type="button" class="btn secondary quick-act-btn" data-action="unlock">Unlock PC</button>
               <button type="button" class="btn secondary laptop-quick-launch" data-target="terminal">Open Terminal</button>
@@ -143,6 +150,23 @@
             </div>
             <p id="home-jarvis-reply" class="reply-box" aria-live="polite">Ready — ask CIPHER cleanly on localhost.</p>
           </section>
+
+          <section class="card stack-gap">
+            <div class="card-head">
+              <h2>Clipboard Continuity</h2>
+              <button type="button" id="clipboard-pull-btn" class="btn secondary">Copy from PC</button>
+            </div>
+            <form id="clipboard-form" class="inline-row" novalidate>
+              <div class="field flex-grow">
+                <label for="clipboard-input">Send text to workstation clipboard</label>
+                <div class="inline-row">
+                  <input id="clipboard-input" type="text" placeholder="Paste phone text or link to send to PC...">
+                  <button type="submit" class="btn primary">Send to PC</button>
+                </div>
+              </div>
+            </form>
+            <p id="clipboard-preview" class="muted mono"></p>
+          </section>
         </div>
       </div>
     </section>
@@ -156,6 +180,10 @@
             <p class="muted" id="laptop-path-pill">~</p>
           </div>
           <div class="action-row">
+            <button type="button" id="files-mode-browse" class="btn primary">Browse</button>
+            <button type="button" id="files-mode-shots" class="btn secondary">Screenshots</button>
+            <button type="button" id="laptop-upload-btn" class="btn secondary">Upload</button>
+            <input type="file" id="laptop-upload-input" hidden>
             <button type="button" id="laptop-up-btn" class="btn secondary">Up</button>
             <button type="button" id="laptop-refresh-btn" class="btn secondary">Refresh</button>
             <button type="button" id="laptop-term-here-btn" class="btn secondary">Shell Here</button>
@@ -192,6 +220,7 @@
         </form>
 
         <ul id="laptop-fs-list" class="artifact-list fs-list"></ul>
+        <ul id="laptop-shots-grid" class="gallery-grid" hidden></ul>
       </section>
     </section>
 
@@ -459,6 +488,7 @@
           </div>
           <div class="action-row">
             <button type="button" id="pair-target-auto" class="btn secondary">Auto</button>
+            <button type="button" id="pair-target-relay" class="btn secondary">Remote Relay</button>
             <button type="button" id="pair-target-lan" class="btn secondary">Wi-Fi</button>
             <button type="button" id="pair-target-wg" class="btn secondary">Cellular WG</button>
             <button type="button" id="adb-reverse-btn" class="btn primary">USB ADB</button>
@@ -472,6 +502,39 @@
             <button type="button" id="copy-pair-url-btn" class="btn secondary">Copy</button>
           </div>
           <a id="download-ca-link" class="btn secondary" href="/api/v1/tls/ca.crt" hidden>Download Local TLS CA (.crt)</a>
+
+          <details>
+            <summary>Cross-Network Relay (Render / Cellular / Any Wi-Fi)</summary>
+            <div class="stack-gap mt-md">
+              <div class="card-head">
+                <strong>Relay Tunnel</strong>
+                <span class="pill" id="relay-status-pill">Disabled</span>
+              </div>
+              <p class="muted">End-to-end AES-256-GCM encrypted between your phone and PC. The Render relay forwards opaque ciphertexts only.</p>
+              <form id="relay-config-form" class="stack-form" novalidate>
+                <div class="field">
+                  <label for="relay-url-input">Render Relay URL</label>
+                  <input id="relay-url-input" type="url" placeholder="https://strain-relay.onrender.com">
+                </div>
+                <div class="field">
+                  <label for="relay-secret-input">Relay Shared Secret (Optional)</label>
+                  <input id="relay-secret-input" type="password" placeholder="Leave blank if unchanging or open relay">
+                </div>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="relay-enabled-chk" checked>
+                  <span>Enable outbound encrypted relay tunnel</span>
+                </label>
+                <div class="action-row">
+                  <button type="submit" class="btn primary">Save Relay Config</button>
+                  <button type="button" id="relay-rotate-btn" class="btn secondary">Rotate Device ID</button>
+                </div>
+              </form>
+              <div class="inline-row">
+                <code id="relay-remote-url" class="url-chip">—</code>
+                <button type="button" id="relay-copy-url-btn" class="btn secondary">Copy</button>
+              </div>
+            </div>
+          </details>
 
           <details>
             <summary>Self-Hosted WireGuard (Cellular ↔ Home Wi-Fi)</summary>
@@ -571,6 +634,84 @@
               </div>
             </details>
           </section>
+
+          <section class="card stack-gap">
+            <div class="card-head">
+              <h2>Privacy Shield &amp; Live Audit</h2>
+              <span class="pill" id="privacy-overall-pill">Checking...</span>
+            </div>
+            <div class="toggle-list">
+              <label class="toggle-row">
+                <span>Require E2EE over Remote Relay (Zero-Trust)</span>
+                <input type="checkbox" id="priv-e2e-relay" checked>
+              </label>
+              <label class="toggle-row">
+                <span>Allow Remote Unlock while away</span>
+                <input type="checkbox" id="priv-remote-unlock" checked>
+              </label>
+              <label class="toggle-row">
+                <span>Allow On-Demand Camera Peek</span>
+                <input type="checkbox" id="priv-camera-enabled" checked>
+              </label>
+              <label class="toggle-row">
+                <span>Allow Files &amp; Screenshots Read</span>
+                <input type="checkbox" id="priv-files-read" checked>
+              </label>
+              <label class="toggle-row">
+                <span>Allow File Uploads &amp; Edits</span>
+                <input type="checkbox" id="priv-files-write" checked>
+              </label>
+              <label class="toggle-row">
+                <span>Allow Clipboard Continuity Sync</span>
+                <input type="checkbox" id="priv-clipboard" checked>
+              </label>
+            </div>
+            <div class="action-row">
+              <button type="button" id="privacy-run-check-btn" class="btn primary">Run Privacy Self-Check</button>
+              <button type="button" id="privacy-refresh-audit-btn" class="btn secondary">Refresh Audit</button>
+            </div>
+            <ul id="privacy-checks-list" class="artifact-list"></ul>
+            <details>
+              <summary>Recent Privacy Access Audit Log</summary>
+              <ul id="privacy-audit-list" class="artifact-list fs-list mt-sm"></ul>
+            </details>
+          </section>
+
+          <section class="card stack-gap">
+            <div class="card-head">
+              <h2>User Feedback (Keep / Change)</h2>
+              <button type="button" id="feedback-refresh-btn" class="btn secondary">Refresh</button>
+            </div>
+            <form id="feedback-form" class="stack-form" novalidate>
+              <div class="field-pair">
+                <div class="field">
+                  <label for="feedback-category">Area</label>
+                  <select id="feedback-category">
+                    <option value="feature">Feature</option>
+                    <option value="ui">UI &amp; Colors</option>
+                    <option value="relay">Cross-Network Relay</option>
+                    <option value="privacy">Privacy &amp; Lock</option>
+                    <option value="files">Files &amp; Screenshots</option>
+                    <option value="camera">Camera Peek</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="feedback-rating">Rating (1–5)</label>
+                  <input id="feedback-rating" type="number" min="1" max="5" value="5">
+                </div>
+              </div>
+              <div class="field">
+                <label for="feedback-keep">What to keep</label>
+                <input id="feedback-keep" type="text" placeholder="Clean layout, speed, controls...">
+              </div>
+              <div class="field">
+                <label for="feedback-change">What to improve / change</label>
+                <textarea id="feedback-change" rows="2" placeholder="Describe anything to adjust next..."></textarea>
+              </div>
+              <button type="submit" class="btn primary">Submit Feedback</button>
+            </form>
+            <ul id="feedback-list" class="artifact-list fs-list"></ul>
+          </section>
         </div>
       </div>
     </section>
@@ -642,6 +783,43 @@
     </div>
   </dialog>
 
-  <script type="module" src="/static/app.js?v=2.2.2"></script>
+  <dialog id="media-dialog" closedby="any" aria-labelledby="media-dialog-title">
+    <div class="card-head">
+      <h1 id="media-dialog-title">Media Preview</h1>
+      <span class="pill" id="media-dialog-meta">—</span>
+    </div>
+    <div class="media-frame">
+      <img id="media-dialog-img" class="media-img" alt="Preview from workstation" hidden>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" id="media-dialog-download-btn" class="btn secondary">Download</button>
+      <button type="button" id="media-dialog-close-btn" class="btn primary" autofocus>Close</button>
+    </div>
+  </dialog>
+
+  <dialog id="camera-dialog" closedby="any" aria-labelledby="camera-dialog-title">
+    <div class="card-head">
+      <h1 id="camera-dialog-title">Camera Peek (Privacy Guarded)</h1>
+      <span class="pill" id="camera-status-pill">Idle</span>
+    </div>
+    <p class="muted" id="camera-privacy-note">On-demand frame capture only. Camera hardware closes cleanly after each snapshot.</p>
+    <div class="inline-row">
+      <div class="field flex-grow">
+        <label for="camera-device-select">Camera Device</label>
+        <select id="camera-device-select"></select>
+      </div>
+    </div>
+    <div class="media-frame">
+      <img id="camera-preview-img" class="media-img" alt="Workstation camera snapshot" hidden>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" id="camera-snap-btn" class="btn primary">Capture Now</button>
+      <button type="button" id="camera-live-btn" class="btn secondary">Start Auto Peek</button>
+      <button type="button" id="camera-save-btn" class="btn secondary" disabled>Save Frame</button>
+      <button type="button" id="camera-close-btn" class="btn secondary">Close</button>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js?v=2.3.0"></script>
 </body>
 </html>

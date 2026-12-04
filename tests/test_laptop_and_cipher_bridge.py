@@ -199,8 +199,8 @@ def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
     assert "innerHTML" not in js
     assert "fetchWithTimeout" in js
     assert "copyText" in js
-    assert "strain-pwa-v2-2-2" in sw
-    assert "/static/app.js?v=2.2.2" in html
+    assert "strain-pwa-v2-3-0" in sw
+    assert "/static/app.js?v=2.3.0" in html
 
     unit = _render_user_service_unit(port=8420, tls=False, with_cipher=True)
     assert "--bind 0.0.0.0 --allow-lan --port 8420 --with-cipher" in unit
@@ -274,6 +274,24 @@ def test_window_close_and_quick_controls_api(tmp_path: Path, monkeypatch: pytest
             assert ("kill", (43210, signal.SIGUSR1)) in calls
             assert any(c[0] == "run" and "unlock-session" in c[1] for c in calls)
             assert any(c[0] == "run" and "dpms" in c[1] for c in calls)
+
+            # Verify Hyprland Lua fallback for focus_window and 404 on missing window
+            lua_focus_calls: list[list[str]] = []
+
+            def fake_focus_run(args, **kw):
+                lua_focus_calls.append(list(args))
+                if len(args) >= 4 and args[2] == "focuswindow":
+                    return SimpleNamespace(returncode=7, stdout="", stderr="Note: dispatch in lua is a shorthand for hl.dispatch(...)")
+                if args == ["/usr/bin/hyprctl", "dispatch", 'hl.dsp.focus({ window = "address:0xdead" })']:
+                    return SimpleNamespace(returncode=0, stdout="warning: hl.focus: window not found\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+            monkeypatch.setattr(laptop_mod.subprocess, "run", fake_focus_run)
+            foc_ok = client.post("/api/v1/laptop/windows/focus", json={"address": "0x1234"})
+            assert foc_ok.status_code == 200
+            assert ["/usr/bin/hyprctl", "dispatch", 'hl.dsp.focus({ window = "address:0x1234" })'] in lua_focus_calls
+            foc_miss = client.post("/api/v1/laptop/windows/focus", json={"address": "0xdead"})
+            assert foc_miss.status_code == 404
     finally:
         if psutil.pid_exists(stubborn.pid):
             stubborn.kill()

@@ -31,10 +31,12 @@ from strain.laptop import (
     list_directory,
     list_processes,
     read_file_preview,
+    run_privacy_self_check,
     terminate_process,
 )
 from strain.probe import probe_host
 from strain.provision import ProvisionOptions, build_artifacts, diff_artifact, export_bundle
+from strain.relay import create_relay_app
 from strain.server import create_app, resolve_bind_host
 from strain.sessions import (
     WorkspaceGuardError,
@@ -64,6 +66,9 @@ wol_app = typer.Typer(help="Inspect wired NIC Wake-on-LAN status and send magic 
 laptop_app = typer.Typer(help="Browse files, manage processes, and launch laptop apps safely.")
 cipher_app = typer.Typer(help="Control local CIPHER Jarvis engine and Antigravity verify loops.")
 service_app = typer.Typer(help="Manage persistent user-level systemd service for Strain + CIPHER.")
+relay_app = typer.Typer(help="Configure outbound encrypted tunnel to a Render/self-hosted relay.")
+privacy_app = typer.Typer(help="Inspect Privacy Shield policy toggles, audit log, and run privacy checks.")
+feedback_app = typer.Typer(help="Manage local user feedback notes (what to keep / what to change).")
 
 app.add_typer(mobile_app, name="mobile")
 app.add_typer(wg_app, name="wg")
@@ -75,6 +80,9 @@ app.add_typer(wol_app, name="wol")
 app.add_typer(laptop_app, name="laptop")
 app.add_typer(cipher_app, name="cipher")
 app.add_typer(service_app, name="service")
+app.add_typer(relay_app, name="relay")
+app.add_typer(privacy_app, name="privacy")
+app.add_typer(feedback_app, name="feedback")
 
 console = Console()
 
@@ -208,9 +216,12 @@ def serve(
     tls: bool = typer.Option(False, "--tls", help="Enable HTTPS/WSS using local self-signed ECDSA certs."),
     qr: bool = typer.Option(False, "--qr", help="Print scannable mobile pairing QR code at startup."),
     with_cipher: bool = typer.Option(False, "--with-cipher", help="Also ensure local CIPHER server is running on loopback."),
+    relay: Optional[str] = typer.Option(None, "--relay", help="Connect outbound encrypted tunnel to this relay URL (e.g. https://strain-relay.onrender.com)."),
 ) -> None:
     """Start Strain Mobile PWA & v1 API control server."""
     store = StateStore()
+    if relay:
+        store.configure_relay(relay_url=relay, enabled=True)
     try:
         host = resolve_bind_host(bind, allow_lan=allow_lan, store=store)
     except RuntimeError as exc:
@@ -246,12 +257,19 @@ def serve(
     primary_host = display_hosts[0] if display_hosts else host
     pair_url = f"{scheme}://{primary_host}:{port}/#pair={tok}"
 
+    relay_cfg = store.get_relay()
+    relay_note = ""
+    if relay_cfg.enabled and relay_cfg.relay_url:
+        remote_pair = f"{relay_cfg.relay_url.rstrip('/')}/d/{relay_cfg.device_id}/#pair={tok}"
+        relay_note = f"\nRemote Relay QR URL: [cyan]{remote_pair}[/cyan]"
+
     console.print(
         Panel.fit(
             f"Strain Mobile PWA v{__version__} (API v{API_VERSION} · {WS_PROTOCOL})\n"
             + "\n".join(f"URL: [bold cyan]{scheme}://{h}:{port}/[/bold cyan]" for h in display_hosts)
             + f"\nPairing Token: [bold green]{tok}[/bold green]"
             + f"\nOne-Tap / QR URL: [dim]{pair_url}[/dim]"
+            + relay_note
             + cert_note,
             title="Strain Self-Hosted Control Center",
         )
@@ -932,6 +950,196 @@ def service_stop() -> None:
     """Stop user-level strain.service."""
     subprocess.run(["systemctl", "--user", "stop", "strain.service"], check=True)
     console.print("Stopped strain.service.")
+
+
+@app.command("relay-server")
+def relay_server_cmd(
+    host: str = typer.Option("0.0.0.0", "--host", help="Bind host for the zero-trust relay server."),
+    port: Optional[int] = typer.Option(None, "--port", help="Listen port (defaults to $PORT or 8080)."),
+    secret: Optional[str] = typer.Option(None, "--secret", help="Optional shared agent registration secret."),
+) -> None:
+    """Run the zero-trust HTTP + WebSocket relay server (Render.com / Docker entrypoint)."""
+    actual_port = port if port is not None else int(os.environ.get("PORT", "8080"))
+    relay_secret = secret if secret is not None else os.environ.get("STRAIN_RELAY_SECRET", "")
+    console.print(
+        f"Starting Strain Zero-Trust Relay on [cyan]{host}:{actual_port}[/cyan] "
+        f"(shared_secret={'configured' if relay_secret else 'open-by-device-secret'})"
+    )
+    uvicorn.run(create_relay_app(shared_secret=relay_secret), host=host, port=actual_port, log_level="info")
+
+
+@relay_app.command("connect")
+def relay_connect(
+    url: str = typer.Argument(..., help="Public https:// URL of your Render or self-hosted Strain relay."),
+    secret: Optional[str] = typer.Option(None, "--secret", help="Relay shared secret matching STRAIN_RELAY_SECRET."),
+    rotate_device: bool = typer.Option(False, "--rotate-device", help="Rotate random device ID and agent secret."),
+) -> None:
+    """Configure this workstation to connect to a Render or self-hosted relay for cross-cellular access."""
+    store = StateStore()
+    try:
+        cfg = store.configure_relay(
+            relay_url=url,
+            enabled=True,
+            shared_secret=secret,
+            rotate_device=rotate_device,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Invalid relay URL:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    tok = store.get_or_create_token()
+    remote_url = f"{cfg.relay_url.rstrip('/')}/d/{cfg.device_id}/#pair={tok}"
+    console.print(f"[green]Relay configured:[/green] {cfg.relay_url}")
+    console.print(f"Device ID: [bold]{cfg.device_id}[/bold]")
+    console.print(f"Remote E2EE URL: [cyan]{remote_url}[/cyan]")
+    console.print("Restart `strain service restart` (or `strain serve`) if running in background.")
+
+
+@relay_app.command("status")
+def relay_status_cmd() -> None:
+    """Show configured Render/remote relay settings."""
+    store = StateStore()
+    cfg = store.get_relay()
+    console.print(
+        f"Enabled: [bold]{cfg.enabled}[/bold] · URL: [cyan]{cfg.relay_url or '-'}[/cyan] · "
+        f"Device ID: [bold]{cfg.device_id}[/bold]"
+    )
+
+
+@relay_app.command("pair")
+def relay_pair_cmd(qr: bool = typer.Option(True, "--qr/--no-qr", help="Display QR code in terminal.")) -> None:
+    """Print one-tap E2EE URL and QR code for cross-network relay access."""
+    store = StateStore()
+    cfg = store.get_relay()
+    if not cfg.relay_url:
+        console.print("[red]No relay URL configured.[/red] Run `strain relay connect https://<app>.onrender.com`.")
+        raise typer.Exit(code=1)
+    tok = store.get_or_create_token()
+    remote_url = f"{cfg.relay_url.rstrip('/')}/d/{cfg.device_id}/#pair={tok}"
+    console.print(f"Remote E2EE URL: [cyan]{remote_url}[/cyan]")
+    if qr:
+        try:
+            console.print(render_qr_utf8(remote_url))
+        except Exception as exc:
+            console.print(f"[yellow]QR skipped:[/yellow] {exc}")
+
+
+@relay_app.command("disable")
+def relay_disable_cmd() -> None:
+    """Disable outbound remote relay connection."""
+    store = StateStore()
+    cfg = store.get_relay()
+    store.configure_relay(relay_url=cfg.relay_url, enabled=False)
+    console.print("Outbound relay tunnel disabled.")
+
+
+@privacy_app.command("status")
+def privacy_status_cmd() -> None:
+    """Display Privacy Shield policy toggles."""
+    policy = StateStore().get_privacy()
+    table = Table(title="Strain Privacy Shield Policy")
+    table.add_column("Setting", style="bold")
+    table.add_column("State")
+    for key, val in policy.model_dump().items():
+        badge = "[green]ON[/green]" if val else "[yellow]OFF[/yellow]"
+        table.add_row(key, badge)
+    console.print(table)
+
+
+@privacy_app.command("check")
+def privacy_check_cmd(
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable check report JSON."),
+) -> None:
+    """Run live privacy, secret-path, file-mode, and E2EE checks."""
+    store = StateStore()
+    report = run_privacy_self_check(store)
+    if json_output:
+        typer.echo(__import__("json").dumps(report, indent=2))
+        if not report["all_passed"]:
+            raise typer.Exit(code=1)
+        return
+
+    table = Table(title="Strain Privacy & Security Verification")
+    table.add_column("Check", style="bold")
+    table.add_column("Result")
+    table.add_column("Detail")
+    for chk in report["checks"]:
+        badge = "[green]PASS[/green]" if chk["passed"] else "[red]FAIL[/red]"
+        table.add_row(chk["id"], badge, chk["detail"])
+    console.print(table)
+    if not report["all_passed"]:
+        raise typer.Exit(code=1)
+
+
+@privacy_app.command("set")
+def privacy_set_cmd(
+    camera: Optional[bool] = typer.Option(None, "--camera/--no-camera", help="Allow on-demand camera peek."),
+    unlock: Optional[bool] = typer.Option(None, "--unlock/--no-unlock", help="Allow remote screen unlock."),
+    files_read: Optional[bool] = typer.Option(None, "--files-read/--no-files-read", help="Allow browsing/downloading files & screenshots."),
+    files_write: Optional[bool] = typer.Option(None, "--files-write/--no-files-write", help="Allow uploading/editing files."),
+    clipboard: Optional[bool] = typer.Option(None, "--clipboard/--no-clipboard", help="Allow bidirectional clipboard sync."),
+    e2e_relay: Optional[bool] = typer.Option(None, "--e2e-relay/--no-e2e-relay", help="Require AES-GCM E2EE over remote relay."),
+) -> None:
+    """Update Privacy Shield policy toggles."""
+    changes = {}
+    if camera is not None:
+        changes["camera_enabled"] = camera
+    if unlock is not None:
+        changes["remote_unlock_enabled"] = unlock
+    if files_read is not None:
+        changes["files_read_enabled"] = files_read
+    if files_write is not None:
+        changes["files_write_enabled"] = files_write
+    if clipboard is not None:
+        changes["clipboard_enabled"] = clipboard
+    if e2e_relay is not None:
+        changes["require_e2e_for_relay"] = e2e_relay
+    updated = StateStore().update_privacy(**changes)
+    console.print(f"[green]Updated privacy policy:[/green] {updated.model_dump()}")
+
+
+@feedback_app.command("list")
+def feedback_list_cmd(limit: int = typer.Option(20, "--limit")) -> None:
+    """List saved user feedback entries."""
+    entries = StateStore().list_feedback(limit=limit)
+    if not entries:
+        console.print("No feedback entries recorded yet.")
+        return
+    table = Table(title="Strain User Feedback Notes")
+    table.add_column("ID", style="dim")
+    table.add_column("Rating")
+    table.add_column("Category")
+    table.add_column("Keep")
+    table.add_column("Change")
+    for item in entries:
+        table.add_row(
+            item["id"][:8],
+            f"{item['rating']}/5",
+            item["category"],
+            (item.get("keep_notes") or "")[:40],
+            (item.get("change_notes") or "")[:40],
+        )
+    console.print(table)
+
+
+@feedback_app.command("add")
+def feedback_add_cmd(
+    keep: str = typer.Option("", "--keep", help="What works well / should be kept."),
+    change: str = typer.Option("", "--change", help="What should be changed or fixed."),
+    category: str = typer.Option("feature", "--category", help="Category: ui, relay, privacy, files, camera, feature."),
+    rating: int = typer.Option(5, "--rating", min=1, max=5),
+) -> None:
+    """Record a new user feedback item."""
+    try:
+        entry = StateStore().append_feedback(
+            category=category,
+            rating=rating,
+            keep_notes=keep,
+            change_notes=change,
+        )
+        console.print(f"Saved feedback entry [bold]{entry['id']}[/bold].")
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
 
 
 def main() -> None:

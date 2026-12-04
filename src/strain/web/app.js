@@ -1,3 +1,13 @@
+const BASE_PREFIX = (location.pathname.match(/^(\/d\/[^/]+)/)?.[1]) || '';
+const E2EE_SALT_BYTES = new TextEncoder().encode('strain-e2e-salt-v1');
+const E2EE_INFO_BYTES = new TextEncoder().encode('strain-e2e-aesgcm-v1');
+const E2EE_AAD_STR = 'strain-e2e-v1';
+const E2EE_AAD_BYTES = new TextEncoder().encode(E2EE_AAD_STR);
+const E2EE_DB_NAME = 'strain-e2e-db';
+const E2EE_STORE_NAME = 'keys';
+const E2EE_KEY_ID = 'active_e2e_key';
+const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'bmp']);
+
 const state = {
   authenticated: false,
   overview: null,
@@ -7,13 +17,163 @@ const state = {
   wsPingTimer: null,
   artifacts: [],
   qrUrls: new Set(),
+  mediaUrls: new Set(),
   deferredInstallPrompt: null,
   lastPairTarget: 'auto',
   laptopPath: null,
   laptopParent: null,
+  filesMode: 'browse',
   editingFilePath: null,
   cipherLoopTimer: null,
+  e2eKey: null,
+  fromRelay: false,
+  e2eRequired: false,
+  cameraTimer: null,
+  cameraBusy: false,
+  lastCameraBlob: null,
+  mediaDownloadPath: null,
+  mediaDownloadName: null,
 };
+
+function withBase(url) {
+  if (!url || !url.startsWith('/')) return url;
+  if (BASE_PREFIX && url.startsWith(BASE_PREFIX + '/')) return url;
+  return `${BASE_PREFIX}${url}`;
+}
+
+function canUseE2EE() {
+  return Boolean(window.isSecureContext && window.crypto?.subtle);
+}
+
+function bytesToB64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function openE2EDb() {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(E2EE_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(E2EE_STORE_NAME)) {
+          req.result.createObjectStore(E2EE_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function loadPersistedE2EKey() {
+  const db = await openE2EDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(E2EE_STORE_NAME, 'readonly');
+      const getReq = tx.objectStore(E2EE_STORE_NAME).get(E2EE_KEY_ID);
+      getReq.onsuccess = () => resolve(getReq.result || null);
+      getReq.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function savePersistedE2EKey(key) {
+  const db = await openE2EDb();
+  if (!db) return;
+  await new Promise((resolve) => {
+    try {
+      const tx = db.transaction(E2EE_STORE_NAME, 'readwrite');
+      if (key) tx.objectStore(E2EE_STORE_NAME).put(key, E2EE_KEY_ID);
+      else tx.objectStore(E2EE_STORE_NAME).delete(E2EE_KEY_ID);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function deriveE2EKeyFromToken(token) {
+  if (!canUseE2EE()) return null;
+  const cleaned = String(token || '').trim();
+  if (cleaned.length < 16) return null;
+  const rawBytes = new TextEncoder().encode(cleaned);
+  const baseKey = await crypto.subtle.importKey('raw', rawBytes, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: E2EE_SALT_BYTES, info: E2EE_INFO_BYTES },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function e2eEncryptEnvelope(key, payload) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plainBytes = new TextEncoder().encode(JSON.stringify(payload));
+  const ctBuf = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: E2EE_AAD_BYTES },
+    key,
+    plainBytes
+  );
+  return {
+    v: 1,
+    nonce: bytesToB64(iv),
+    aad: E2EE_AAD_STR,
+    ct: bytesToB64(new Uint8Array(ctBuf)),
+  };
+}
+
+async function e2eDecryptEnvelope(key, envelope) {
+  if (!envelope || Number(envelope.v) !== 1 || envelope.aad !== E2EE_AAD_STR) {
+    throw new Error('Invalid E2EE response envelope');
+  }
+  const iv = b64ToBytes(envelope.nonce);
+  const ct = b64ToBytes(envelope.ct);
+  const plainBuf = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv, additionalData: E2EE_AAD_BYTES },
+    key,
+    ct
+  );
+  return JSON.parse(new TextDecoder().decode(plainBuf));
+}
+
+function updateTransportBadge() {
+  const pill = document.getElementById('transport-pill');
+  if (!pill) return;
+  pill.classList.remove('ok', 'warn');
+  if (state.e2eKey && state.fromRelay) {
+    pill.textContent = 'E2EE · Relay';
+    pill.classList.add('ok');
+  } else if (state.e2eKey) {
+    pill.textContent = 'E2EE · Direct';
+    pill.classList.add('ok');
+  } else if (state.fromRelay) {
+    pill.textContent = 'Relay (Needs E2EE)';
+    pill.classList.add('warn');
+  } else {
+    pill.textContent = 'Direct';
+  }
+}
 
 const tabs = [...document.querySelectorAll('[role="tab"]')];
 const panels = [...document.querySelectorAll('[role="tabpanel"]')];
@@ -151,12 +311,74 @@ async function copyText(text) {
   if (!ok) throw new Error('Clipboard copy unavailable on this origin.');
 }
 
-async function api(url, opts = {}) {
-  const { timeoutMs = 15000, ...rest } = opts;
+async function rawApiRequest(url, opts = {}) {
+  const { timeoutMs = 15000, suppressAuthModal = false, ...rest } = opts;
+  const method = String(rest.method || 'GET').toUpperCase();
+  const headers = { 'Content-Type': 'application/json', ...(rest.headers || {}) };
+
+  if (state.e2eKey) {
+    const qIdx = url.indexOf('?');
+    const cleanPath = qIdx >= 0 ? url.slice(0, qIdx) : url;
+    const queryStr = qIdx >= 0 ? url.slice(qIdx + 1) : '';
+    const bodyStr = typeof rest.body === 'string' ? rest.body : '';
+    const bodyB64 = bodyStr ? bytesToB64(new TextEncoder().encode(bodyStr)) : '';
+    const innerReq = {
+      id: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+      ts: Date.now() / 1000,
+      method,
+      path: cleanPath,
+      query: queryStr,
+      headers: Object.entries(headers),
+      body_b64: bodyB64,
+    };
+    const env = await e2eEncryptEnvelope(state.e2eKey, innerReq);
+    const outerRes = await fetchWithTimeout(
+      withBase('/api/v1/e2e/rpc'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(env),
+      },
+      timeoutMs
+    );
+    if (outerRes.status === 401) {
+      state.e2eKey = null;
+      await savePersistedE2EKey(null);
+      state.authenticated = false;
+      updateTransportBadge();
+      updateAuthButton();
+      if (!suppressAuthModal) openAuthDialog();
+      throw new Error('Authentication required');
+    }
+    const respEnv = await outerRes.json().catch(() => null);
+    if (!outerRes.ok) {
+      throw new Error(respEnv?.detail || `E2EE request failed (${outerRes.status})`);
+    }
+    const innerRes = await e2eDecryptEnvelope(state.e2eKey, respEnv);
+    const status = Number(innerRes.status || 500);
+    const rawBytes = innerRes.body_b64 ? b64ToBytes(innerRes.body_b64) : new Uint8Array(0);
+    const hdrMap = new Map();
+    for (const pair of innerRes.headers || []) {
+      if (Array.isArray(pair) && pair.length === 2) {
+        hdrMap.set(String(pair[0]).toLowerCase(), String(pair[1]));
+      }
+    }
+    if (status === 401) {
+      state.e2eKey = null;
+      await savePersistedE2EKey(null);
+      state.authenticated = false;
+      updateTransportBadge();
+      updateAuthButton();
+      if (!suppressAuthModal) openAuthDialog();
+      throw new Error('Authentication required');
+    }
+    return { ok: status >= 200 && status < 300, status, bytes: rawBytes, headers: hdrMap };
+  }
+
   const res = await fetchWithTimeout(
-    url,
+    withBase(url),
     {
-      headers: { 'Content-Type': 'application/json', ...(rest.headers || {}) },
+      headers,
       ...rest,
     },
     timeoutMs
@@ -164,14 +386,46 @@ async function api(url, opts = {}) {
   if (res.status === 401) {
     state.authenticated = false;
     updateAuthButton();
-    openAuthDialog();
+    if (!suppressAuthModal) openAuthDialog();
     throw new Error('Authentication required');
   }
-  const data = await res.json().catch(() => ({}));
+  const buf = new Uint8Array(await res.arrayBuffer());
+  const hdrMap = new Map();
+  res.headers.forEach((v, k) => hdrMap.set(k.toLowerCase(), v));
+  return { ok: res.ok, status: res.status, bytes: buf, headers: hdrMap };
+}
+
+async function api(url, opts = {}) {
+  const res = await rawApiRequest(url, opts);
+  const text = new TextDecoder().decode(res.bytes);
+  let data = {};
+  try {
+    if (text) data = JSON.parse(text);
+  } catch {
+    data = {};
+  }
   if (!res.ok) {
     throw new Error(data.detail || `Request failed (${res.status})`);
   }
   return data;
+}
+
+async function apiBlob(url, opts = {}) {
+  const res = await rawApiRequest(url, opts);
+  if (!res.ok) {
+    const text = new TextDecoder().decode(res.bytes);
+    let data = {};
+    try {
+      if (text) data = JSON.parse(text);
+    } catch {}
+    throw new Error(data.detail || `Request failed (${res.status})`);
+  }
+  const ct = res.headers.get('content-type') || 'application/octet-stream';
+  return {
+    blob: new Blob([res.bytes], { type: ct }),
+    contentType: ct,
+    headers: res.headers,
+  };
 }
 
 /* Validation ARIA sync (:user-invalid + aria-describedby) */
@@ -292,12 +546,18 @@ function selectTab(tab, moveFocus = false) {
 
   if (!state.authenticated) return;
   if (targetId === 'panel-home') loadHomeApps();
-  else if (targetId === 'panel-files') loadLaptopFs();
-  else if (targetId === 'panel-cipher') {
+  else if (targetId === 'panel-files') {
+    if (state.filesMode === 'shots') loadScreenshots();
+    else loadLaptopFs();
+  } else if (targetId === 'panel-cipher') {
     loadCipherPanel();
     loadGitDiff();
   } else if (targetId === 'panel-system') {
     loadMobileAndWg();
+    loadRelayStatus();
+    loadPrivacyStatus();
+    loadPrivacyAudit();
+    loadFeedback();
     loadLaptopProcesses();
     loadLaptopServices();
     loadProvision();
@@ -360,7 +620,7 @@ function openArtifactModal(title, meta, text, qrSvg = null) {
 
 async function loadMeta() {
   try {
-    const meta = await fetchWithTimeout('/api/v1/meta', {}, 6000).then((r) => r.json());
+    const meta = await fetchWithTimeout(withBase('/api/v1/meta'), {}, 6000).then((r) => r.json());
     document.getElementById('api-version-pill').textContent = `API v${meta.api_version}`;
     document.getElementById('tls-pill').textContent = meta.tls_enabled ? 'HTTPS' : 'HTTP';
   } catch {}
@@ -548,14 +808,27 @@ async function refreshAll() {
   const activeTab = document.querySelector('[role="tab"][aria-selected="true"]');
   const panelId = activeTab?.dataset?.panel;
   if (panelId === 'panel-home') await loadHomeApps();
-  else if (panelId === 'panel-files') await loadLaptopFs();
-  else if (panelId === 'panel-cipher') await Promise.all([loadCipherPanel(), loadGitDiff()]);
+  else if (panelId === 'panel-files') {
+    if (state.filesMode === 'shots') await loadScreenshots();
+    else await loadLaptopFs();
+  } else if (panelId === 'panel-cipher') await Promise.all([loadCipherPanel(), loadGitDiff()]);
   else if (panelId === 'panel-system') {
-    await Promise.all([loadMobileAndWg(), loadLaptopProcesses(), loadLaptopServices(), loadProvision(), loadWol()]);
+    await Promise.all([
+      loadMobileAndWg(),
+      loadRelayStatus(),
+      loadPrivacyStatus(),
+      loadPrivacyAudit(),
+      loadFeedback(),
+      loadLaptopProcesses(),
+      loadLaptopServices(),
+      loadProvision(),
+      loadWol(),
+    ]);
   }
 }
 
 function clearSensitiveDomState() {
+  stopCameraPeek();
   closeTmuxSocket();
   clearInterval(state.jobTimer);
   state.jobTimer = null;
@@ -567,7 +840,10 @@ function clearSensitiveDomState() {
   state.editingFilePath = null;
   for (const url of state.qrUrls) URL.revokeObjectURL(url);
   state.qrUrls.clear();
-  for (const id of ['pair-qr-img', 'artifact-qr-img']) {
+  for (const url of state.mediaUrls) URL.revokeObjectURL(url);
+  state.mediaUrls.clear();
+  state.lastCameraBlob = null;
+  for (const id of ['pair-qr-img', 'artifact-qr-img', 'media-dialog-img', 'camera-preview-img']) {
     const img = document.getElementById(id);
     if (img) {
       img.hidden = true;
@@ -578,6 +854,8 @@ function clearSensitiveDomState() {
   document.getElementById('pair-qr-fallback').hidden = false;
   document.getElementById('pair-qr-fallback').textContent = 'Unlock to generate pairing QR code.';
   document.getElementById('pair-url-preview').textContent = '—';
+  document.getElementById('relay-remote-url').textContent = '—';
+  document.getElementById('clipboard-preview').textContent = '';
   document.getElementById('home-apps-list').replaceChildren();
   document.getElementById('wg-peers-list').replaceChildren();
   document.getElementById('provision-list').replaceChildren();
@@ -587,9 +865,13 @@ function clearSensitiveDomState() {
   document.getElementById('tmux-output').textContent = 'Sign in to view tmux stream.';
   document.getElementById('agy-job-output').textContent = 'No task executed yet.';
   document.getElementById('laptop-fs-list').replaceChildren();
+  document.getElementById('laptop-shots-grid').replaceChildren();
   document.getElementById('laptop-breadcrumbs').replaceChildren();
   document.getElementById('laptop-proc-list').replaceChildren();
   document.getElementById('laptop-svc-list').replaceChildren();
+  document.getElementById('privacy-checks-list').replaceChildren();
+  document.getElementById('privacy-audit-list').replaceChildren();
+  document.getElementById('feedback-list').replaceChildren();
   document.getElementById('cipher-chat-log').textContent = 'Sign in to talk to local CIPHER.';
   document.getElementById('cipher-traps-list').replaceChildren();
   document.getElementById('cipher-loops-list').replaceChildren();
@@ -605,6 +887,18 @@ function closeTmuxSocket() {
   document.getElementById('ws-status-badge').textContent = 'Disconnected';
 }
 
+async function sendTmuxWsPayload(obj) {
+  const ws = state.tmuxSocket;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  if (state.e2eKey) {
+    const env = await e2eEncryptEnvelope(state.e2eKey, { ...obj, ts: Date.now() / 1000 });
+    ws.send(JSON.stringify({ type: 'e2e', ...env }));
+  } else {
+    ws.send(JSON.stringify(obj));
+  }
+  return true;
+}
+
 function connectTmuxSocket(sessionName) {
   if (!sessionName || !state.authenticated) return;
   if (state.tmuxSocket && state.tmuxSocket.datasetSession === sessionName && state.tmuxSocket.readyState <= 1) {
@@ -612,21 +906,32 @@ function connectTmuxSocket(sessionName) {
   }
   closeTmuxSocket();
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws/v1/tmux/${encodeURIComponent(sessionName)}`);
+  const ws = new WebSocket(`${proto}://${location.host}${BASE_PREFIX}/ws/v1/tmux/${encodeURIComponent(sessionName)}`);
   ws.datasetSession = sessionName;
   state.tmuxSocket = ws;
   const badge = document.getElementById('ws-status-badge');
   badge.textContent = 'Connecting';
 
-  ws.addEventListener('open', () => {
-    badge.textContent = 'Live';
-    state.wsPingTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' }));
-    }, 20000);
-  });
-  ws.addEventListener('message', (ev) => {
+  ws.addEventListener('open', async () => {
     try {
-      const frame = JSON.parse(ev.data);
+      if (state.e2eKey) {
+        const env = await e2eEncryptEnvelope(state.e2eKey, { action: 'auth', ts: Date.now() / 1000 });
+        ws.send(JSON.stringify({ type: 'auth_e2e', ...env }));
+      }
+      badge.textContent = state.e2eKey ? 'Live (E2EE)' : 'Live';
+      state.wsPingTimer = setInterval(() => {
+        sendTmuxWsPayload({ type: 'ping' }).catch(() => {});
+      }, 20000);
+    } catch {
+      ws.close();
+    }
+  });
+  ws.addEventListener('message', async (ev) => {
+    try {
+      let frame = JSON.parse(ev.data);
+      if (frame.type === 'e2e' && state.e2eKey) {
+        frame = await e2eDecryptEnvelope(state.e2eKey, frame);
+      }
       if (frame.type === 'pane') {
         document.getElementById('tmux-output').textContent = frame.output || '(empty pane)';
       } else if (frame.type === 'error') {
@@ -689,6 +994,7 @@ async function loadPairing(target = state.lastPairTarget) {
   }
   const caLink = document.getElementById('download-ca-link');
   caLink.hidden = !data.ca_available;
+  caLink.href = withBase('/api/v1/tls/ca.crt');
 }
 
 async function loadWireguard() {
@@ -809,6 +1115,126 @@ function formatBytes(n) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function setMediaImageUrl(imgEl, blob) {
+  const prev = imgEl.dataset.blobUrl;
+  if (prev) {
+    URL.revokeObjectURL(prev);
+    state.mediaUrls.delete(prev);
+  }
+  const url = URL.createObjectURL(blob);
+  state.mediaUrls.add(url);
+  imgEl.dataset.blobUrl = url;
+  imgEl.src = url;
+  imgEl.hidden = false;
+  return url;
+}
+
+function triggerBlobDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename || 'download';
+  a.className = 'visually-hidden';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+function isImageFilename(name) {
+  const idx = String(name || '').lastIndexOf('.');
+  if (idx < 0) return false;
+  return IMAGE_EXTS.has(name.slice(idx + 1).toLowerCase());
+}
+
+async function downloadLaptopFile(filePath, filename) {
+  try {
+    const { blob } = await apiBlob(`/api/v1/laptop/file/raw?download=1&path=${encodeURIComponent(filePath)}`, {
+      timeoutMs: 30000,
+    });
+    triggerBlobDownload(blob, filename || 'file');
+    showToast(`Downloaded ${filename || 'file'}.`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function openMediaPreview(filePath, filename, metaText = '') {
+  try {
+    const { blob } = await apiBlob(`/api/v1/laptop/file/raw?path=${encodeURIComponent(filePath)}`, {
+      timeoutMs: 30000,
+    });
+    const img = document.getElementById('media-dialog-img');
+    setMediaImageUrl(img, blob);
+    document.getElementById('media-dialog-title').textContent = filename || 'Preview';
+    document.getElementById('media-dialog-meta').textContent = metaText || formatBytes(blob.size);
+    state.mediaDownloadPath = filePath;
+    state.mediaDownloadName = filename || 'image';
+    document.getElementById('media-dialog').showModal();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function setFilesMode(mode) {
+  state.filesMode = mode === 'shots' ? 'shots' : 'browse';
+  const isShots = state.filesMode === 'shots';
+  document.getElementById('files-mode-browse').classList.toggle('primary', !isShots);
+  document.getElementById('files-mode-browse').classList.toggle('secondary', isShots);
+  document.getElementById('files-mode-shots').classList.toggle('primary', isShots);
+  document.getElementById('files-mode-shots').classList.toggle('secondary', !isShots);
+  document.getElementById('laptop-fs-list').hidden = isShots;
+  document.getElementById('laptop-shots-grid').hidden = !isShots;
+  if (isShots) loadScreenshots().catch((err) => showToast(err.message));
+  else loadLaptopFs().catch((err) => showToast(err.message));
+}
+
+async function loadScreenshots() {
+  const data = await api('/api/v1/laptop/screenshots');
+  const grid = document.getElementById('laptop-shots-grid');
+  grid.replaceChildren();
+  document.getElementById('laptop-path-pill').textContent = `Screenshots (${data.count || 0})`;
+  const shots = data.screenshots || [];
+  if (!shots.length) {
+    grid.appendChild(el('li', { class: 'muted', text: 'No screenshots found yet. Tap Screenshot or Snap & View on Home.' }));
+    return;
+  }
+  for (const shot of shots) {
+    const thumb = el('img', { class: 'gallery-thumb', alt: shot.name, hidden: true });
+    const title = el('strong', { text: shot.name });
+    const meta = el('div', { class: 'muted', text: `${formatBytes(shot.size)} · ${shot.modified_at}` });
+    const loadBtn = el('button', {
+      type: 'button',
+      class: 'btn secondary',
+      text: 'Preview',
+      onclick: async () => {
+        try {
+          const { blob } = await apiBlob(`/api/v1/laptop/file/raw?path=${encodeURIComponent(shot.path)}`, { timeoutMs: 25000 });
+          setMediaImageUrl(thumb, blob);
+          loadBtn.textContent = 'Expand';
+          loadBtn.onclick = () => openMediaPreview(shot.path, shot.name, `${formatBytes(shot.size)} · ${shot.modified_at}`);
+        } catch (err) {
+          showToast(err.message);
+        }
+      },
+    });
+    const dlBtn = el('button', {
+      type: 'button',
+      class: 'btn secondary',
+      text: 'Download',
+      onclick: () => downloadLaptopFile(shot.path, shot.name),
+    });
+    grid.appendChild(
+      el('li', { class: 'gallery-card' }, [
+        thumb,
+        title,
+        meta,
+        el('div', { class: 'action-row' }, [loadBtn, dlBtn]),
+      ])
+    );
+  }
+}
+
 async function loadLaptopFs(pathOverride = state.laptopPath) {
   const hidden = document.getElementById('laptop-hidden-chk').checked ? '1' : '0';
   const qs = new URLSearchParams({ hidden });
@@ -850,14 +1276,32 @@ async function loadLaptopFs(pathOverride = state.laptopPath) {
     ]);
     const actions = [];
     if (!entry.blocked) {
-      actions.push(
-        el('button', {
-          type: 'button',
-          class: 'btn secondary',
-          text: entry.is_dir ? 'Open' : 'View / Edit',
-          onclick: () => (entry.is_dir ? loadLaptopFs(entry.path) : openLaptopFile(entry.path)),
-        })
-      );
+      if (entry.is_dir) {
+        actions.push(
+          el('button', {
+            type: 'button',
+            class: 'btn secondary',
+            text: 'Open',
+            onclick: () => loadLaptopFs(entry.path),
+          })
+        );
+      } else {
+        const isImg = isImageFilename(entry.name);
+        actions.push(
+          el('button', {
+            type: 'button',
+            class: 'btn secondary',
+            text: isImg ? 'View Image' : 'View / Edit',
+            onclick: () => (isImg ? openMediaPreview(entry.path, entry.name, formatBytes(entry.size)) : openLaptopFile(entry.path)),
+          }),
+          el('button', {
+            type: 'button',
+            class: 'btn secondary',
+            text: 'Download',
+            onclick: () => downloadLaptopFile(entry.path, entry.name),
+          })
+        );
+      }
     }
     list.appendChild(el('li', { class: 'artifact-item' }, [info, el('div', { class: 'action-row' }, actions)]));
   }
@@ -938,26 +1382,213 @@ async function loadLaptopServices() {
   } catch {}
 }
 
+function stopCameraPeek() {
+  if (state.cameraTimer) {
+    clearInterval(state.cameraTimer);
+    state.cameraTimer = null;
+  }
+  const btn = document.getElementById('camera-live-btn');
+  if (btn) btn.textContent = 'Start Auto Peek';
+  const pill = document.getElementById('camera-status-pill');
+  if (pill && pill.textContent === 'Live Peek') pill.textContent = 'Stopped';
+}
+
+async function captureCameraSnapshot() {
+  if (state.cameraBusy) return;
+  state.cameraBusy = true;
+  const pill = document.getElementById('camera-status-pill');
+  pill.textContent = 'Capturing...';
+  try {
+    const dev = document.getElementById('camera-device-select').value;
+    const qs = dev ? `?device=${encodeURIComponent(dev)}` : '';
+    const { blob, headers } = await apiBlob(`/api/v1/camera/snapshot${qs}`, { timeoutMs: 15000 });
+    setMediaImageUrl(document.getElementById('camera-preview-img'), blob);
+    state.lastCameraBlob = blob;
+    document.getElementById('camera-save-btn').disabled = false;
+    const usedDev = headers.get('x-camera-device') || dev || 'camera';
+    pill.textContent = state.cameraTimer ? `Live Peek · ${usedDev}` : `Captured · ${usedDev}`;
+  } catch (err) {
+    pill.textContent = 'Blocked / Error';
+    stopCameraPeek();
+    showToast(err.message);
+  } finally {
+    state.cameraBusy = false;
+  }
+}
+
+async function openCameraPeek() {
+  try {
+    const data = await api('/api/v1/camera/devices');
+    const sel = document.getElementById('camera-device-select');
+    sel.replaceChildren();
+    const cams = data.cameras || [];
+    if (!cams.length) {
+      sel.appendChild(el('option', { value: '', text: 'No camera device detected' }));
+    } else {
+      for (const cam of cams) {
+        sel.appendChild(el('option', { value: cam.device, text: `${cam.label} (${cam.device})` }));
+      }
+    }
+    document.getElementById('camera-dialog').showModal();
+    if (cams.length) await captureCameraSnapshot();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function loadRelayStatus() {
+  try {
+    const data = await api('/api/v1/relay/status');
+    const pill = document.getElementById('relay-status-pill');
+    pill.classList.remove('ok', 'warn');
+    if (data.connected) {
+      pill.textContent = 'Connected';
+      pill.classList.add('ok');
+    } else if (data.enabled && data.relay_url) {
+      pill.textContent = 'Connecting...';
+      pill.classList.add('warn');
+    } else {
+      pill.textContent = 'Disabled';
+    }
+    if (data.relay_url) document.getElementById('relay-url-input').value = data.relay_url;
+    document.getElementById('relay-enabled-chk').checked = Boolean(data.enabled);
+    document.getElementById('relay-remote-url').textContent = data.remote_base_url || '—';
+  } catch {}
+}
+
+async function loadPrivacyStatus() {
+  try {
+    const data = await api('/api/v1/privacy/status');
+    const policy = data.policy || {};
+    document.getElementById('priv-e2e-relay').checked = Boolean(policy.require_e2e_for_relay);
+    document.getElementById('priv-remote-unlock').checked = Boolean(policy.remote_unlock_enabled);
+    document.getElementById('priv-camera-enabled').checked = Boolean(policy.camera_enabled);
+    document.getElementById('priv-files-read').checked = Boolean(policy.files_read_enabled);
+    document.getElementById('priv-files-write').checked = Boolean(policy.files_write_enabled);
+    document.getElementById('priv-clipboard').checked = Boolean(policy.clipboard_enabled);
+
+    const pill = document.getElementById('privacy-overall-pill');
+    pill.classList.remove('ok', 'warn');
+    if (data.all_passed) {
+      pill.textContent = `${data.passed_count}/${data.total_checks} Passed`;
+      pill.classList.add('ok');
+    } else {
+      pill.textContent = `${data.passed_count}/${data.total_checks} Attention`;
+      pill.classList.add('warn');
+    }
+
+    const list = document.getElementById('privacy-checks-list');
+    list.replaceChildren();
+    for (const chk of data.checks || []) {
+      list.appendChild(
+        el('li', { class: 'artifact-item' }, [
+          el('div', { class: 'item-meta' }, [
+            el('strong', { text: `${chk.passed ? '✓' : '✕'} ${chk.label}` }),
+            el('div', { class: 'muted', text: chk.detail }),
+          ]),
+          el('span', { class: `pill ${chk.passed ? 'ok' : 'warn'}`, text: chk.passed ? 'PASS' : 'FAIL' }),
+        ])
+      );
+    }
+  } catch {}
+}
+
+async function loadPrivacyAudit() {
+  try {
+    const data = await api('/api/v1/privacy/audit?limit=30');
+    const list = document.getElementById('privacy-audit-list');
+    list.replaceChildren();
+    const rows = data.audit || [];
+    if (!rows.length) {
+      list.appendChild(el('li', { class: 'muted', text: 'No sensitive actions recorded yet.' }));
+      return;
+    }
+    for (const row of rows) {
+      const okOutcome = row.outcome === 'allowed';
+      list.appendChild(
+        el('li', { class: 'artifact-item' }, [
+          el('div', { class: 'item-meta' }, [
+            el('strong', { text: `${row.action} (${row.transport}${row.e2e ? ' · E2EE' : ''})` }),
+            el('div', { class: 'muted', text: `${row.ts} · ${row.detail || ''}` }),
+          ]),
+          el('span', { class: `pill ${okOutcome ? 'ok' : 'warn'}`, text: row.outcome }),
+        ])
+      );
+    }
+  } catch {}
+}
+
+async function loadFeedback() {
+  try {
+    const data = await api('/api/v1/feedback?limit=25');
+    const list = document.getElementById('feedback-list');
+    list.replaceChildren();
+    const entries = data.entries || [];
+    if (!entries.length) {
+      list.appendChild(el('li', { class: 'muted', text: 'No feedback submitted yet.' }));
+      return;
+    }
+    for (const item of entries) {
+      const delBtn = el('button', {
+        type: 'button',
+        class: 'btn secondary',
+        text: 'Delete',
+        onclick: async () => {
+          await api(`/api/v1/feedback/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+          await loadFeedback();
+        },
+      });
+      list.appendChild(
+        el('li', { class: 'artifact-item' }, [
+          el('div', { class: 'item-meta' }, [
+            el('strong', { text: `${item.rating}/5 · ${item.category}` }),
+            el('div', { class: 'muted', text: `Keep: ${item.keep_notes || '—'} | Change: ${item.change_notes || '—'}` }),
+          ]),
+          delBtn,
+        ])
+      );
+    }
+  } catch {}
+}
+
 /* ── Auth & Boot ──────────────────────────────────────────────── */
 async function performLogin(tokenValue) {
-  await fetchWithTimeout(
-    '/api/v1/auth/login',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: tokenValue.trim() }),
-    },
-    8000
-  ).then(async (res) => {
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || 'Authentication failed');
-  });
+  const cleaned = tokenValue.trim();
+  if (canUseE2EE()) {
+    const candKey = await deriveE2EKeyFromToken(cleaned);
+    if (!candKey) throw new Error('Pairing token too short.');
+    state.e2eKey = candKey;
+    try {
+      const status = await api('/api/v1/auth/status', { suppressAuthModal: true });
+      state.fromRelay = Boolean(status.relay);
+      await savePersistedE2EKey(candKey);
+    } catch (err) {
+      state.e2eKey = null;
+      await savePersistedE2EKey(null);
+      updateTransportBadge();
+      throw err;
+    }
+  } else {
+    await fetchWithTimeout(
+      withBase('/api/v1/auth/login'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: cleaned }),
+      },
+      8000
+    ).then(async (res) => {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Authentication failed');
+    });
+  }
   state.authenticated = true;
+  updateTransportBadge();
   updateAuthButton();
   const dlg = document.getElementById('auth-dialog');
   if (dlg.open) dlg.close('authenticated');
   await refreshAll();
-  showToast('Connected to laptop.');
+  showToast(state.e2eKey ? 'Connected with E2EE encryption.' : 'Connected to workstation.');
 }
 
 async function handleHashPairing() {
@@ -986,9 +1617,12 @@ document.getElementById('auth-btn').addEventListener('click', async () => {
     openAuthDialog();
     return;
   }
-  await api('/api/v1/auth/logout', { method: 'POST' });
+  await api('/api/v1/auth/logout', { method: 'POST' }).catch(() => {});
+  state.e2eKey = null;
+  await savePersistedE2EKey(null);
   state.authenticated = false;
   clearSensitiveDomState();
+  updateTransportBadge();
   updateAuthButton();
   showToast('Signed out.');
 });
@@ -1100,6 +1734,112 @@ for (const chip of document.querySelectorAll('.home-prompt-chip')) {
 }
 
 /* File explorer controls */
+document.getElementById('files-mode-browse').addEventListener('click', () => setFilesMode('browse'));
+document.getElementById('files-mode-shots').addEventListener('click', () => setFilesMode('shots'));
+document.getElementById('laptop-upload-btn').addEventListener('click', () => {
+  document.getElementById('laptop-upload-input').click();
+});
+document.getElementById('laptop-upload-input').addEventListener('change', async (e) => {
+  const input = e.currentTarget;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  if (file.size > 18 * 1024 * 1024) {
+    showToast('File too large for single upload (max 18 MB).');
+    return;
+  }
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const content_b64 = bytesToB64(buf);
+    await api('/api/v1/laptop/upload', {
+      method: 'POST',
+      timeoutMs: 45000,
+      body: JSON.stringify({
+        dir: state.laptopPath || '~',
+        filename: file.name,
+        content_b64,
+      }),
+    });
+    showToast(`Uploaded ${file.name}.`);
+    if (state.filesMode === 'shots') await loadScreenshots();
+    else await loadLaptopFs();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+document.getElementById('snap-view-btn').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/v1/laptop/quick', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'screenshot' }),
+    });
+    if (res.path) {
+      await openMediaPreview(res.path, res.filename || 'screenshot.png', 'Fresh Screenshot');
+    } else {
+      showToast(res.reply || 'Screenshot captured.');
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+document.getElementById('open-camera-btn').addEventListener('click', openCameraPeek);
+document.getElementById('camera-snap-btn').addEventListener('click', captureCameraSnapshot);
+document.getElementById('camera-live-btn').addEventListener('click', () => {
+  if (state.cameraTimer) {
+    stopCameraPeek();
+  } else {
+    captureCameraSnapshot();
+    state.cameraTimer = setInterval(captureCameraSnapshot, 1100);
+    document.getElementById('camera-live-btn').textContent = 'Stop Auto Peek';
+  }
+});
+document.getElementById('camera-save-btn').addEventListener('click', () => {
+  if (!state.lastCameraBlob) return;
+  triggerBlobDownload(state.lastCameraBlob, `camera-${Date.now()}.jpg`);
+});
+document.getElementById('camera-close-btn').addEventListener('click', () => {
+  stopCameraPeek();
+  document.getElementById('camera-dialog').close('close');
+});
+document.getElementById('camera-dialog').addEventListener('close', stopCameraPeek);
+document.getElementById('media-dialog-close-btn').addEventListener('click', () => {
+  document.getElementById('media-dialog').close('close');
+});
+document.getElementById('media-dialog-download-btn').addEventListener('click', () => {
+  if (state.mediaDownloadPath) {
+    downloadLaptopFile(state.mediaDownloadPath, state.mediaDownloadName || 'file');
+  }
+});
+
+document.getElementById('clipboard-pull-btn').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/v1/laptop/clipboard');
+    const txt = res.text || '';
+    document.getElementById('clipboard-preview').textContent = txt || '(clipboard empty)';
+    if (txt) {
+      document.getElementById('clipboard-input').value = txt;
+      await copyText(txt).catch(() => {});
+      showToast('Copied workstation clipboard.');
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+document.getElementById('clipboard-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const txt = document.getElementById('clipboard-input').value;
+  try {
+    await api('/api/v1/laptop/clipboard', {
+      method: 'POST',
+      body: JSON.stringify({ text: txt }),
+    });
+    document.getElementById('clipboard-preview').textContent = txt;
+    showToast('Sent text to workstation clipboard.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
 document.getElementById('laptop-up-btn').addEventListener('click', () => {
   if (state.laptopParent) loadLaptopFs(state.laptopParent);
 });
@@ -1233,12 +1973,12 @@ for (const btn of document.querySelectorAll('.key-btn')) {
     const rawKey = btn.dataset.rawKey;
     const litKey = btn.dataset.literalKey;
     if (state.tmuxSocket?.readyState === WebSocket.OPEN) {
-      state.tmuxSocket.send(JSON.stringify({
+      sendTmuxWsPayload({
         type: 'keys',
         keys: rawKey || litKey,
         literal: !rawKey,
         press_enter: Boolean(litKey),
-      }));
+      }).catch((err) => showToast(err.message));
       return;
     }
     await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}/keys`, {
@@ -1256,7 +1996,7 @@ document.getElementById('tmux-send-form').addEventListener('submit', async (e) =
   const text = input.value;
   input.value = '';
   if (state.tmuxSocket?.readyState === WebSocket.OPEN) {
-    state.tmuxSocket.send(JSON.stringify({ type: 'keys', keys: text, literal: true, press_enter: true }));
+    sendTmuxWsPayload({ type: 'keys', keys: text, literal: true, press_enter: true }).catch((err) => showToast(err.message));
     return;
   }
   await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}/keys`, {
@@ -1545,8 +2285,110 @@ document.getElementById('cipher-loop-form').addEventListener('submit', async (e)
 
 /* System controls */
 document.getElementById('pair-target-auto').addEventListener('click', () => loadPairing('auto'));
+document.getElementById('pair-target-relay').addEventListener('click', () => loadPairing('relay'));
 document.getElementById('pair-target-lan').addEventListener('click', () => loadPairing('lan'));
 document.getElementById('pair-target-wg').addEventListener('click', () => loadPairing('wg'));
+
+document.getElementById('relay-config-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const secretVal = document.getElementById('relay-secret-input').value.trim();
+    const res = await api('/api/v1/relay/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        relay_url: document.getElementById('relay-url-input').value.trim(),
+        enabled: document.getElementById('relay-enabled-chk').checked,
+        shared_secret: secretVal || null,
+      }),
+    });
+    document.getElementById('relay-secret-input').value = '';
+    document.getElementById('relay-remote-url').textContent = res.remote_base_url || '—';
+    await loadRelayStatus();
+    await loadPairing('relay');
+    showToast('Saved cross-network relay configuration.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+document.getElementById('relay-rotate-btn').addEventListener('click', async () => {
+  if (!(await confirmAction('Rotate relay Device ID? Existing Render bookmarks will stop working.'))) return;
+  try {
+    await api('/api/v1/relay/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        relay_url: document.getElementById('relay-url-input').value.trim(),
+        enabled: document.getElementById('relay-enabled-chk').checked,
+        rotate_device: true,
+      }),
+    });
+    await loadRelayStatus();
+    await loadPairing('relay');
+    showToast('Rotated workstation relay Device ID.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+document.getElementById('relay-copy-url-btn').addEventListener('click', async () => {
+  const txt = document.getElementById('relay-remote-url').textContent;
+  if (!txt || txt === '—') return;
+  await copyText(txt).then(() => showToast('Copied relay URL.')).catch((err) => showToast(err.message));
+});
+
+const PRIVACY_TOGGLES = [
+  ['priv-e2e-relay', 'require_e2e_for_relay'],
+  ['priv-remote-unlock', 'remote_unlock_enabled'],
+  ['priv-camera-enabled', 'camera_enabled'],
+  ['priv-files-read', 'files_read_enabled'],
+  ['priv-files-write', 'files_write_enabled'],
+  ['priv-clipboard', 'clipboard_enabled'],
+];
+
+for (const [elemId, fieldKey] of PRIVACY_TOGGLES) {
+  document.getElementById(elemId).addEventListener('change', async (e) => {
+    try {
+      await api('/api/v1/privacy/policy', {
+        method: 'POST',
+        body: JSON.stringify({ [fieldKey]: e.currentTarget.checked }),
+      });
+      await loadPrivacyStatus();
+      await loadPrivacyAudit();
+      showToast('Updated Privacy Shield.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+document.getElementById('privacy-run-check-btn').addEventListener('click', async () => {
+  await loadPrivacyStatus();
+  await loadPrivacyAudit();
+  showToast('Privacy verification completed.');
+});
+document.getElementById('privacy-refresh-audit-btn').addEventListener('click', loadPrivacyAudit);
+document.getElementById('feedback-refresh-btn').addEventListener('click', loadFeedback);
+
+document.getElementById('feedback-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/v1/feedback', {
+      method: 'POST',
+      body: JSON.stringify({
+        category: document.getElementById('feedback-category').value,
+        rating: Number(document.getElementById('feedback-rating').value || 5),
+        keep_notes: document.getElementById('feedback-keep').value.trim(),
+        change_notes: document.getElementById('feedback-change').value.trim(),
+      }),
+    });
+    e.currentTarget.reset();
+    document.getElementById('feedback-rating').value = '5';
+    await loadFeedback();
+    showToast('Saved feedback note.');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
 
 document.getElementById('adb-reverse-btn').addEventListener('click', async () => {
   try {
@@ -1655,16 +2497,35 @@ async function bootstrap() {
   initDialogSupport();
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker.register(withBase('/sw.js')).catch(() => {});
   }
 
   await loadMeta();
   const pairedFromHash = await handleHashPairing();
   if (!pairedFromHash) {
     try {
-      const authRes = await fetchWithTimeout('/api/v1/auth/status', {}, 6000);
+      const authRes = await fetchWithTimeout(withBase('/api/v1/auth/status'), {}, 6000);
       const auth = await authRes.json().catch(() => ({}));
+      state.fromRelay = Boolean(auth.relay);
+      state.e2eRequired = Boolean(auth.e2e_required);
       state.authenticated = Boolean(auth.authenticated);
+
+      if (!state.authenticated && canUseE2EE()) {
+        const storedKey = await loadPersistedE2EKey();
+        if (storedKey) {
+          state.e2eKey = storedKey;
+          try {
+            const check = await api('/api/v1/auth/status', { suppressAuthModal: true });
+            state.authenticated = Boolean(check.authenticated);
+            state.fromRelay = Boolean(check.relay);
+          } catch {
+            state.e2eKey = null;
+            await savePersistedE2EKey(null);
+          }
+        }
+      }
+
+      updateTransportBadge();
       updateAuthButton();
       if (state.authenticated) {
         await refreshAll();
@@ -1672,6 +2533,7 @@ async function bootstrap() {
         openAuthDialog();
       }
     } catch (err) {
+      updateTransportBadge();
       updateAuthButton();
       openAuthDialog();
       document.getElementById('auth-error').textContent = err.message || 'Unable to reach Strain server.';
