@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -726,8 +727,93 @@ def _read_pipewire_volume() -> dict[str, Any]:
     return {"volume": None, "muted": None}
 
 
+_LOCKER_BINARIES = ("hyprlock", "swaylock")
+
+
+def _running_locker_procs() -> list[psutil.Process]:
+    """Return active user-owned Wayland screen-locker processes."""
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        uid = None
+    found: list[psutil.Process] = []
+    for proc in psutil.process_iter(["pid", "name", "uids"]):
+        try:
+            name = (proc.info.get("name") or "").strip().lower()
+            if name not in _LOCKER_BINARIES:
+                continue
+            uids = proc.info.get("uids")
+            if uid is not None and uids is not None and uids.real != uid:
+                continue
+            found.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    return found
+
+
+def _run_loginctl_session_action(subcmd: str) -> bool:
+    """Invoke `loginctl <subcmd>` against active user session(s) best-effort."""
+    loginctl = shutil.which("loginctl")
+    if not loginctl:
+        return False
+    subprocess.run([loginctl, subcmd], capture_output=True, timeout=2.0, check=False)
+    try:
+        ls = subprocess.run([loginctl, "list-sessions", "--no-legend"], capture_output=True, text=True, timeout=2.0, check=False)
+        uid_str = str(os.getuid())
+        for line in ls.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == uid_str and parts[0].isdigit():
+                subprocess.run([loginctl, subcmd, parts[0]], capture_output=True, timeout=2.0, check=False)
+    except Exception:
+        pass
+    return True
+
+
+def _lock_workstation() -> dict[str, Any]:
+    """Lock the active desktop session via Wayland locker or systemd-logind."""
+    active = _running_locker_procs()
+    if active:
+        names = sorted({(p.info.get("name") or "locker").lower() for p in active})
+        return {"action": "lock", "locked": True, "lockers": names, "reply": f"Workstation already locked ({', '.join(names)})."}
+    for tool in _LOCKER_BINARIES:
+        hit = shutil.which(tool)
+        if hit:
+            subprocess.Popen([hit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            return {"action": "lock", "locked": True, "lockers": [tool], "reply": f"Locked workstation ({tool})."}
+    if _run_loginctl_session_action("lock-session"):
+        return {"action": "lock", "locked": True, "lockers": ["loginctl"], "reply": "Screen lock requested."}
+    raise FileNotFoundError("No Wayland/logind screen locker found.")
+
+
+def _unlock_workstation() -> dict[str, Any]:
+    """Unlock the active desktop session safely via locker SIGUSR1 and loginctl."""
+    unlocked: list[str] = []
+    for proc in _running_locker_procs():
+        try:
+            os.kill(proc.pid, signal.SIGUSR1)
+            unlocked.append((proc.info.get("name") or "locker").lower())
+        except (ProcessLookupError, PermissionError, OSError):
+            continue
+
+    logind_ok = _run_loginctl_session_action("unlock-session")
+    hyprctl = shutil.which("hyprctl")
+    if hyprctl:
+        subprocess.run([hyprctl, "dispatch", "dpms", "on"], capture_output=True, timeout=1.5, check=False)
+
+    if not unlocked and not logind_ok:
+        raise FileNotFoundError("No Wayland/logind session unlock mechanism found.")
+
+    unique_names = sorted(set(unlocked))
+    reply = (
+        f"Unlocked workstation ({', '.join(unique_names)})."
+        if unique_names
+        else "Session unlock requested."
+    )
+    return {"action": "unlock", "locked": False, "unlocked": unique_names, "reply": reply}
+
+
 def quick_control(action: str, *, home_dir: Path | None = None) -> dict[str, Any]:
-    """Execute instant safe one-tap mobile laptop controls (audio, lock, screenshot)."""
+    """Execute instant safe one-tap mobile laptop controls (audio, lock/unlock, screenshot)."""
     act = (action or "").strip().lower()
     wpctl = shutil.which("wpctl")
     pactl = shutil.which("pactl")
@@ -756,16 +842,10 @@ def quick_control(action: str, *, home_dir: Path | None = None) -> dict[str, Any
         return {"action": act, **info, "reply": f"Volume {info.get('volume', '?')}%"}
 
     if act == "lock":
-        for tool in ("hyprlock", "swaylock"):
-            hit = shutil.which(tool)
-            if hit:
-                subprocess.Popen([hit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-                return {"action": act, "reply": f"Locked workstation ({tool})."}
-        loginctl = shutil.which("loginctl")
-        if loginctl:
-            subprocess.run([loginctl, "lock-session"], capture_output=True, timeout=2.0, check=False)
-            return {"action": act, "reply": "Screen lock requested."}
-        raise FileNotFoundError("No Wayland/logind screen locker found.")
+        return _lock_workstation()
+
+    if act == "unlock":
+        return _unlock_workstation()
 
     if act == "screenshot":
         grim = shutil.which("grim")

@@ -98,7 +98,7 @@ Once unlocked in the PWA, use the four streamlined mobile tabs:
 1. **Home**:
    - Live laptop vitals (`CPU Load`, `Memory`, `Battery`, `Audio` progress bars) and the top **Awake: On/Off** switch.
    - **Open Apps & Windows**: Lists active Hyprland desktop windows and background user apps with one-tap **Focus** and **Close** actions (`hyprctl closewindow` + process tree `SIGTERM`/`SIGKILL` verification).
-   - **Quick Controls**: One-tap `Mute / Unmute`, `Vol -`, `Vol +`, `Screenshot`, `Lock PC`, app shortcuts (`Terminal`, `Browser`, `Antigravity`), and custom app/URL launcher.
+   - **Quick Controls**: One-tap `Mute / Unmute`, `Vol -`, `Vol +`, `Screenshot`, `Lock PC`, `Unlock PC`, app shortcuts (`Terminal`, `Browser`, `Antigravity`), and custom app/URL launcher.
    - **Quick Ask Jarvis**: Instant command bar + quick prompt chips wired to local CIPHER.
 2. **Files**:
    - Quick folder shortcuts (`Home`, `For Ide`, `Projects`, `Downloads`, `Documents`), accessible `<nav>` slash breadcrumbs, `Up`, `Refresh`, `Shell Here`, `Hidden` toggle, and folder creator.

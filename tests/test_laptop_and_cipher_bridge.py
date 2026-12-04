@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import signal
 import socket
 import ssl
 import subprocess
@@ -193,6 +194,8 @@ def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
     assert 'id="panel-cipher"' in html
     assert 'id="panel-system"' in html
     assert 'id="file-editor-dialog"' in html
+    assert 'data-action="lock"' in html
+    assert 'data-action="unlock"' in html
     assert "innerHTML" not in js
     assert "fetchWithTimeout" in js
     assert "copyText" in js
@@ -204,7 +207,9 @@ def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
     assert "--tls" not in unit
 
 
-def test_window_close_and_quick_controls_api(tmp_path: Path) -> None:
+def test_window_close_and_quick_controls_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    import strain.laptop as laptop_mod
     from strain.probe import default_runner, probe_adb
 
     store = StateStore(state_dir=tmp_path / "state")
@@ -239,6 +244,36 @@ def test_window_close_and_quick_controls_api(tmp_path: Path) -> None:
 
             bad_act = client.post("/api/v1/laptop/quick", json={"action": "rm_everything"})
             assert bad_act.status_code == 422
+
+            # Verify Lock + Unlock quick actions cleanly with mocked Wayland/logind calls
+            calls: list[tuple[str, object]] = []
+            monkeypatch.setattr(laptop_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if name in {"hyprlock", "loginctl", "hyprctl"} else None)
+            monkeypatch.setattr(laptop_mod, "_running_locker_procs", lambda: [])
+            monkeypatch.setattr(
+                laptop_mod.subprocess,
+                "Popen",
+                lambda args, **kw: calls.append(("popen", list(args))) or SimpleNamespace(pid=99999),
+            )
+            monkeypatch.setattr(
+                laptop_mod.subprocess,
+                "run",
+                lambda args, **kw: calls.append(("run", list(args))) or SimpleNamespace(returncode=0, stdout="", stderr=""),
+            )
+            locked_res = client.post("/api/v1/laptop/quick", json={"action": "lock"})
+            assert locked_res.status_code == 200
+            assert locked_res.json()["locked"] is True
+            assert ("popen", ["/usr/bin/hyprlock"]) in calls
+
+            fake_proc = SimpleNamespace(pid=43210, info={"name": "hyprlock"})
+            monkeypatch.setattr(laptop_mod, "_running_locker_procs", lambda: [fake_proc])
+            monkeypatch.setattr(laptop_mod.os, "kill", lambda pid, sig: calls.append(("kill", (pid, sig))))
+            unlocked_res = client.post("/api/v1/laptop/quick", json={"action": "unlock"})
+            assert unlocked_res.status_code == 200
+            assert unlocked_res.json()["locked"] is False
+            assert "hyprlock" in unlocked_res.json()["unlocked"]
+            assert ("kill", (43210, signal.SIGUSR1)) in calls
+            assert any(c[0] == "run" and "unlock-session" in c[1] for c in calls)
+            assert any(c[0] == "run" and "dpms" in c[1] for c in calls)
     finally:
         if psutil.pid_exists(stubborn.pid):
             stubborn.kill()
