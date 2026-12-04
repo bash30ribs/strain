@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,13 +21,24 @@ from strain.sessions import start_tmux_session
 MAX_EDIT_BYTES = 512_000
 MAX_PREVIEW_BYTES = 200_000
 _SAFE_APP_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+_SAFE_HYPR_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{4,24}$")
 
 _APP_ALIASES: dict[str, list[str]] = {
     "terminal": ["kitty", "alacritty", "wezterm", "foot", "gnome-terminal", "konsole", "xterm"],
-    "browser": ["firefox", "chromium", "google-chrome", "brave", "vivaldi"],
+    "browser": ["firefox", "brave", "google-chrome", "chromium", "vivaldi"],
+    "chrome": ["google-chrome", "chromium", "brave", "firefox"],
+    "firefox": ["firefox"],
     "files": ["thunar", "dolphin", "nautilus", "nemo", "pcmanfm"],
     "editor": ["code", "codium", "zed", "nvim", "kate", "gedit"],
+    "vscode": ["code", "codium"],
     "antigravity": ["agy", "antigravity"],
+}
+
+_LOW_LEVEL_NAMES = {
+    "systemd", "dbus-daemon", "dbus-broker", "pipewire", "wireplumber", "pipewire-pulse",
+    "xdg-desktop-portal", "xdg-document-portal", "xdg-permission-store", "dconf-service",
+    "gvfsd", "at-spi-bus-launcher", "ssh-agent", "gpg-agent", "polkitd", "sleep",
+    "systemd-inhibit", "kworker", "init", "bash", "zsh", "fish", "sh", "uvicorn",
 }
 
 
@@ -352,13 +364,136 @@ def list_processes(limit: int = 35, search: str = "") -> list[dict[str, Any]]:
     return rows[: max(1, min(limit, 100))]
 
 
-def terminate_process(pid: int) -> dict[str, Any]:
-    """Send SIGTERM strictly to a non-critical process owned by the current user."""
-    if pid <= 1:
-        raise LaptopPermissionError("Refusing to terminate PID <= 1.")
-    if pid in {os.getpid(), os.getppid()}:
-        raise LaptopPermissionError("Refusing to terminate Strain server or its parent process.")
+def _hypr_clients() -> list[dict[str, Any]]:
+    """Return raw Hyprland Wayland windows when running under Hyprland."""
+    hyprctl = shutil.which("hyprctl")
+    if not hyprctl:
+        return []
+    try:
+        proc = subprocess.run([hyprctl, "clients", "-j"], capture_output=True, text=True, timeout=2.5, check=False)
+        if proc.returncode != 0:
+            return []
+        data = json.loads(proc.stdout or "[]")
+        return [c for c in data if isinstance(c, dict)] if isinstance(data, list) else []
+    except Exception:
+        return []
 
+
+def _protected_pids() -> set[int]:
+    protected = {0, 1, os.getpid(), os.getppid()}
+    return protected
+
+
+def _friendly_app_name(raw_cls: str, title: str) -> str:
+    cls_clean = raw_cls.strip()
+    if cls_clean:
+        pretty = cls_clean.replace("-", " ").replace("_", " ").strip()
+        return pretty[:1].upper() + pretty[1:]
+    return (title.strip() or "Window")[:40]
+
+
+def list_open_windows() -> list[dict[str, Any]]:
+    """List open GUI windows on the laptop (Hyprland Wayland)."""
+    current_user = os.environ.get("USER") or ""
+    prot = _protected_pids()
+    clients = _hypr_clients()
+    windows: list[dict[str, Any]] = []
+    for c in clients:
+        addr = str(c.get("address") or "")
+        pid = int(c.get("pid") or 0)
+        title = str(c.get("title") or "").strip()
+        cls = str(c.get("class") or c.get("initialClass") or "").strip()
+        init_title = str(c.get("initialTitle") or "").strip()
+        ws = c.get("workspace") if isinstance(c.get("workspace"), dict) else {}
+        ws_name = str(ws.get("name") or ws.get("id") or "")
+        focus_rank = int(c.get("focusHistoryID") or 999)
+        can_close = bool(addr or (pid > 1 and pid not in prot))
+        if current_user and pid > 1:
+            try:
+                if psutil.Process(pid).username() != current_user:
+                    can_close = bool(addr)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        windows.append(
+            {
+                "address": addr,
+                "pid": pid,
+                "app": _friendly_app_name(init_title or cls, title),
+                "app_class": cls,
+                "title": title or init_title or cls or "Window",
+                "workspace": ws_name,
+                "focused": focus_rank == 0,
+                "focus_rank": focus_rank,
+                "can_close": can_close,
+            }
+        )
+    windows.sort(key=lambda w: w["focus_rank"])
+    return windows
+
+
+def list_running_apps(limit: int = 25) -> dict[str, Any]:
+    """Return user-friendly open desktop windows plus grouped heavy user applications."""
+    windows = list_open_windows()
+    window_pids = {w["pid"] for w in windows if w.get("pid")}
+    current_user = os.environ.get("USER") or ""
+    prot = _protected_pids()
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for proc in psutil.process_iter(["pid", "name", "username", "memory_percent", "cpu_percent"]):
+        try:
+            info = proc.info
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        pid = int(info["pid"])
+        user = info.get("username") or ""
+        name = (info.get("name") or "").strip()
+        low = name.lower()
+        if pid in prot or pid in window_pids:
+            continue
+        if current_user and user != current_user:
+            continue
+        if not name or low in _LOW_LEVEL_NAMES or any(low.startswith(p) for p in ("xdg-", "gvfs", "systemd", "dbus")):
+            continue
+        mem = float(info.get("memory_percent") or 0.0)
+        cpu = float(info.get("cpu_percent") or 0.0)
+        if mem < 0.2 and cpu < 0.5:
+            continue
+        bucket = grouped.setdefault(
+            low,
+            {"name": name, "pids": [], "primary_pid": pid, "memory_percent": 0.0, "cpu_percent": 0.0},
+        )
+        bucket["pids"].append(pid)
+        bucket["memory_percent"] = round(bucket["memory_percent"] + mem, 1)
+        bucket["cpu_percent"] = round(bucket["cpu_percent"] + cpu, 1)
+
+    apps = sorted(grouped.values(), key=lambda g: (g["memory_percent"], g["cpu_percent"]), reverse=True)[:limit]
+    return {"windows": windows, "background_apps": apps}
+
+
+def focus_window(address: str) -> dict[str, Any]:
+    """Bring an open desktop window to the foreground on Hyprland."""
+    addr = (address or "").strip()
+    if not _SAFE_HYPR_ADDR_RE.match(addr):
+        raise LaptopPathError(f"Invalid Hyprland window address: {address!r}")
+    hyprctl = shutil.which("hyprctl")
+    if not hyprctl:
+        raise FileNotFoundError("hyprctl is not available on this host.")
+    proc = subprocess.run(
+        [hyprctl, "dispatch", "focuswindow", f"address:{addr}"],
+        capture_output=True,
+        text=True,
+        timeout=3.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "Failed to focus window.")
+    return {"focused": True, "address": addr}
+
+
+def _kill_process_tree(pid: int, *, force: bool = True) -> tuple[str, int, bool]:
+    """Terminate *pid* and its user-owned descendants safely, escalating to SIGKILL if needed."""
+    if pid <= 1 or pid in _protected_pids():
+        raise LaptopPermissionError(f"Refusing to terminate protected PID {pid}.")
     current_user = os.environ.get("USER") or ""
     try:
         proc = psutil.Process(pid)
@@ -374,8 +509,247 @@ def terminate_process(pid: int) -> dict[str, Any]:
             f"Refusing to terminate PID {pid} owned by '{proc_user}' (current user is '{current_user}')."
         )
 
-    proc.terminate()
-    return {"pid": pid, "name": proc_name, "signal": "SIGTERM"}
+    targets: list[psutil.Process] = []
+    prot = _protected_pids()
+    try:
+        for child in proc.children(recursive=True):
+            if child.pid not in prot and (not current_user or child.username() == current_user):
+                targets.append(child)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        pass
+    targets.append(proc)
+
+    for p in targets:
+        try:
+            p.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    _, alive = psutil.wait_procs(targets, timeout=1.2)
+    killed_force = False
+    if alive and force:
+        killed_force = True
+        for p in alive:
+            try:
+                p.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        _, alive = psutil.wait_procs(alive, timeout=0.6)
+
+    try:
+        still_up = any(p.pid == pid for p in alive) or proc.is_running()
+        if still_up and proc.status() == psutil.STATUS_ZOMBIE:
+            still_up = False
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        still_up = False
+    return proc_name, len(targets), (not still_up)
+
+
+def close_window_or_app(
+    *,
+    address: str | None = None,
+    pid: int | None = None,
+    app_name: str | None = None,
+    force_kill: bool = True,
+) -> dict[str, Any]:
+    """Reliably close an open desktop window/app, falling back from Hyprland closewindow to SIGTERM/SIGKILL."""
+    hyprctl = shutil.which("hyprctl")
+    closed_addrs: list[str] = []
+    target_pids: list[int] = []
+
+    if address:
+        addr = address.strip()
+        if not _SAFE_HYPR_ADDR_RE.match(addr):
+            raise LaptopPathError(f"Invalid Hyprland window address: {address!r}")
+        for c in _hypr_clients():
+            if str(c.get("address") or "").lower() == addr.lower() and c.get("pid"):
+                target_pids.append(int(c["pid"]))
+        if hyprctl:
+            subprocess.run(
+                [hyprctl, "dispatch", "closewindow", f"address:{addr}"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            closed_addrs.append(addr)
+
+    if app_name:
+        needle = app_name.strip().lower()
+        for c in _hypr_clients():
+            hay = " ".join(
+                str(c.get(k) or "") for k in ("title", "initialTitle", "class", "initialClass")
+            ).lower()
+            addr = str(c.get("address") or "")
+            if needle in hay and addr:
+                if hyprctl:
+                    subprocess.run(
+                        [hyprctl, "dispatch", "closewindow", f"address:{addr}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=3.0,
+                        check=False,
+                    )
+                    closed_addrs.append(addr)
+                if c.get("pid"):
+                    target_pids.append(int(c["pid"]))
+
+    if pid is not None:
+        target_pids.append(int(pid))
+        if hyprctl and not address:
+            subprocess.run(
+                [hyprctl, "dispatch", "closewindow", f"pid:{int(pid)}"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+
+    if closed_addrs:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            remaining = {str(c.get("address") or "").lower() for c in _hypr_clients()}
+            if all(a.lower() not in remaining for a in closed_addrs):
+                return {"closed": True, "method": "window", "addresses": closed_addrs, "pid": pid}
+            time.sleep(0.15)
+
+    # Graceful window close timed out or headless/grouped process requested: terminate process tree cleanly
+    unique_pids = []
+    prot = _protected_pids()
+    for p in target_pids:
+        if p > 1 and p not in prot and p not in unique_pids:
+            unique_pids.append(p)
+
+    # Also match user processes by app_name if no PID came from windows
+    if app_name and not unique_pids:
+        needle = app_name.strip().lower()
+        current_user = os.environ.get("USER") or ""
+        for pr in psutil.process_iter(["pid", "name", "username"]):
+            try:
+                pinfo = pr.info
+                pname = (pinfo.get("name") or "").lower()
+                if (
+                    (needle == pname or needle in pname)
+                    and pinfo["pid"] not in prot
+                    and (not current_user or pinfo.get("username") == current_user)
+                ):
+                    unique_pids.append(int(pinfo["pid"]))
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+    killed_names: list[str] = []
+    any_closed = bool(closed_addrs)
+    for tpid in unique_pids:
+        try:
+            pname, _, closed_ok = _kill_process_tree(tpid, force=force_kill)
+            killed_names.append(pname)
+            any_closed = any_closed or closed_ok
+        except FileNotFoundError:
+            any_closed = True
+
+    if closed_addrs:
+        remaining = {str(c.get("address") or "").lower() for c in _hypr_clients()}
+        if all(a.lower() not in remaining for a in closed_addrs):
+            return {"closed": True, "method": "process_escalation", "addresses": closed_addrs, "killed": killed_names}
+
+    if not any_closed and not unique_pids:
+        raise FileNotFoundError("No matching open window or user process found to close.")
+
+    return {"closed": any_closed, "method": "process", "addresses": closed_addrs, "killed": killed_names}
+
+
+def terminate_process(pid: int, *, force: bool = True) -> dict[str, Any]:
+    """Terminate a user-owned non-critical process & its children (with SIGKILL fallback if stuck)."""
+    proc_name, count, closed = _kill_process_tree(pid, force=force)
+    # Best effort cleanup of any Hyprland window tied to this PID
+    hyprctl = shutil.which("hyprctl")
+    if hyprctl:
+        subprocess.run(
+            [hyprctl, "dispatch", "closewindow", f"pid:{pid}"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    return {
+        "pid": pid,
+        "name": proc_name,
+        "processes_targeted": count,
+        "closed": closed,
+        "signal": "SIGTERM+SIGKILL" if closed else "SIGTERM",
+    }
+
+
+def _read_pipewire_volume() -> dict[str, Any]:
+    wpctl = shutil.which("wpctl")
+    if wpctl:
+        proc = subprocess.run([wpctl, "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, timeout=2.0, check=False)
+        if proc.returncode == 0 and proc.stdout.strip():
+            m = re.search(r"Volume:\s*([0-9.]+)", proc.stdout)
+            vol = round(float(m.group(1)) * 100) if m else None
+            muted = "[MUTED]" in proc.stdout
+            return {"volume": vol, "muted": muted}
+    return {"volume": None, "muted": None}
+
+
+def quick_control(action: str, *, home_dir: Path | None = None) -> dict[str, Any]:
+    """Execute instant safe one-tap mobile laptop controls (audio, lock, screenshot)."""
+    act = (action or "").strip().lower()
+    wpctl = shutil.which("wpctl")
+    pactl = shutil.which("pactl")
+
+    if act == "mute_toggle":
+        if wpctl:
+            subprocess.run([wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], capture_output=True, timeout=2.0, check=False)
+        elif pactl:
+            subprocess.run([pactl, "set-sink-mute", "@DEFAULT_SINK@", "toggle"], capture_output=True, timeout=2.0, check=False)
+        else:
+            raise FileNotFoundError("Neither wpctl nor pactl is installed.")
+        info = _read_pipewire_volume()
+        return {"action": act, **info, "reply": "Muted" if info.get("muted") else f"Unmuted ({info.get('volume', '?')}%)"}
+
+    if act in {"vol_up", "vol_down"}:
+        step = "5%+" if act == "vol_up" else "5%-"
+        if wpctl:
+            cmd = [wpctl, "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", step]
+            subprocess.run(cmd, capture_output=True, timeout=2.0, check=False)
+        elif pactl:
+            delta = "+5%" if act == "vol_up" else "-5%"
+            subprocess.run([pactl, "set-sink-volume", "@DEFAULT_SINK@", delta], capture_output=True, timeout=2.0, check=False)
+        else:
+            raise FileNotFoundError("Neither wpctl nor pactl is installed.")
+        info = _read_pipewire_volume()
+        return {"action": act, **info, "reply": f"Volume {info.get('volume', '?')}%"}
+
+    if act == "lock":
+        for tool in ("hyprlock", "swaylock"):
+            hit = shutil.which(tool)
+            if hit:
+                subprocess.Popen([hit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return {"action": act, "reply": f"Locked workstation ({tool})."}
+        loginctl = shutil.which("loginctl")
+        if loginctl:
+            subprocess.run([loginctl, "lock-session"], capture_output=True, timeout=2.0, check=False)
+            return {"action": act, "reply": "Screen lock requested."}
+        raise FileNotFoundError("No Wayland/logind screen locker found.")
+
+    if act == "screenshot":
+        grim = shutil.which("grim")
+        if not grim:
+            raise FileNotFoundError("`grim` is not installed for Wayland screenshots.")
+        root = _home_root(home_dir)
+        pics = root / "Pictures"
+        out_dir = pics if pics.is_dir() else root
+        out_file = out_dir / f"strain-shot-{int(time.time())}.png"
+        proc = subprocess.run([grim, str(out_file)], capture_output=True, text=True, timeout=4.0, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or "grim screenshot failed.")
+        return {"action": act, "path": str(out_file), "reply": f"Saved screenshot to {out_file.name}"}
+
+    if act == "volume_status":
+        return {"action": act, **_read_pipewire_volume()}
+
+    raise LaptopPathError(f"Unsupported quick control action: {action!r}")
 
 
 def list_user_services(limit: int = 40) -> dict[str, Any]:

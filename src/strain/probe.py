@@ -463,10 +463,16 @@ def probe_network(runner: CommandRunner, sys_root: Path) -> NetworkPerimeterInfo
 
 
 def probe_adb(runner: CommandRunner) -> AdbInfo:
-    """Inspect connected USB/Wi-Fi Android devices via `adb devices -l`."""
+    """Inspect connected USB/Wi-Fi Android devices without auto-spawning crashed adb daemons on idle polls."""
     adb_bin = shutil.which("adb")
     if not adb_bin:
         return AdbInfo(installed=False)
+    if runner is default_runner:
+        try:
+            with socket.create_connection(("127.0.0.1", 5037), timeout=0.05):
+                pass
+        except OSError:
+            return AdbInfo(installed=True, devices=[])
     res = runner([adb_bin, "devices", "-l"], 3.0)
     devices: list[AdbDeviceInfo] = []
     if res.ok:

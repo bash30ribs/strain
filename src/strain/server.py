@@ -40,12 +40,16 @@ from strain.crypto_net import (
 from strain.laptop import (
     LaptopPathError,
     LaptopPermissionError,
+    close_window_or_app,
     create_directory,
+    focus_window,
     launch_app_or_url,
     list_directory,
     list_processes,
+    list_running_apps,
     list_user_services,
     open_terminal_in_dir,
+    quick_control,
     read_file_preview,
     terminate_process,
     write_text_file,
@@ -209,6 +213,21 @@ class PidPayload(BaseModel):
 
 class LaunchTargetPayload(BaseModel):
     target: str = Field(min_length=1, max_length=512)
+
+
+class WindowFocusPayload(BaseModel):
+    address: str = Field(min_length=3, max_length=64)
+
+
+class WindowClosePayload(BaseModel):
+    address: str | None = None
+    pid: int | None = None
+    app_name: str | None = None
+    force_kill: bool = True
+
+
+class QuickControlPayload(BaseModel):
+    action: str = Field(min_length=1, max_length=32)
 
 
 class CipherChatPayload(BaseModel):
@@ -461,6 +480,9 @@ def create_app(
         cfg = store.load_config()
         sessions = await asyncio.to_thread(list_tmux_sessions)
         mem = psutil.virtual_memory()
+        disk = psutil.disk_usage(str(home_dir or Path.home()))
+        bat = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
+        vol_info = await asyncio.to_thread(quick_control, "volume_status", home_dir=home_dir)
         uptime_secs = max(0, int(time.time() - psutil.boot_time()))
         cpu = psutil.cpu_percent(interval=None)
         return _ok_json(
@@ -472,6 +494,11 @@ def create_app(
                     "memory_percent": mem.percent,
                     "memory_used_gb": round(mem.used / (1024**3), 1),
                     "memory_total_gb": round(mem.total / (1024**3), 1),
+                    "disk_percent": round(disk.percent, 1),
+                    "battery_percent": round(bat.percent) if bat else None,
+                    "battery_plugged": bool(bat.power_plugged) if bat else None,
+                    "volume_percent": vol_info.get("volume"),
+                    "muted": vol_info.get("muted"),
                     "uptime_seconds": uptime_secs,
                 },
                 "inhibit": {
@@ -1132,6 +1159,50 @@ def create_app(
         except (LaptopPathError, ValueError) as exc:
             return _bad_request(str(exc), status_code=422)
 
+    async def api_laptop_apps(request: Request) -> JSONResponse:
+        data = await asyncio.to_thread(list_running_apps)
+        return _ok_json(data)
+
+    async def api_laptop_window_focus(request: Request) -> JSONResponse:
+        try:
+            payload = WindowFocusPayload.model_validate(await request.json())
+            res = await asyncio.to_thread(focus_window, payload.address)
+            return _ok_json(res)
+        except FileNotFoundError as exc:
+            return _bad_request(str(exc), status_code=404)
+        except (LaptopPathError, ValueError, RuntimeError) as exc:
+            return _bad_request(str(exc), status_code=422)
+
+    async def api_laptop_window_close(request: Request) -> JSONResponse:
+        try:
+            payload = WindowClosePayload.model_validate(await request.json())
+            if not any([payload.address, payload.pid is not None, payload.app_name]):
+                return _bad_request("Provide `address`, `pid`, or `app_name`.", status_code=400)
+            res = await asyncio.to_thread(
+                close_window_or_app,
+                address=payload.address,
+                pid=payload.pid,
+                app_name=payload.app_name,
+                force_kill=payload.force_kill,
+            )
+            return _ok_json(res)
+        except LaptopPermissionError as exc:
+            return _bad_request(str(exc), status_code=403)
+        except FileNotFoundError as exc:
+            return _bad_request(str(exc), status_code=404)
+        except (LaptopPathError, ValueError) as exc:
+            return _bad_request(str(exc), status_code=422)
+
+    async def api_laptop_quick(request: Request) -> JSONResponse:
+        try:
+            payload = QuickControlPayload.model_validate(await request.json())
+            res = await asyncio.to_thread(quick_control, payload.action, home_dir=home_dir)
+            return _ok_json(res)
+        except FileNotFoundError as exc:
+            return _bad_request(str(exc), status_code=404)
+        except (LaptopPathError, ValueError, RuntimeError) as exc:
+            return _bad_request(str(exc), status_code=422)
+
     # ── CIPHER Integration Bridge (Local Jarvis + Antigravity Verify Loop) ──
 
     def _cipher_proxy_resp(code: int, data: dict[str, Any]) -> JSONResponse:
@@ -1356,6 +1427,10 @@ def create_app(
         Route("/api/v1/laptop/processes/kill", api_laptop_process_kill, methods=["POST"]),
         Route("/api/v1/laptop/services", api_laptop_services),
         Route("/api/v1/laptop/launch", api_laptop_launch, methods=["POST"]),
+        Route("/api/v1/laptop/apps", api_laptop_apps),
+        Route("/api/v1/laptop/windows/focus", api_laptop_window_focus, methods=["POST"]),
+        Route("/api/v1/laptop/windows/close", api_laptop_window_close, methods=["POST"]),
+        Route("/api/v1/laptop/quick", api_laptop_quick, methods=["POST"]),
         Route("/api/v1/cipher/status", api_cipher_status),
         Route("/api/v1/cipher/start", api_cipher_start, methods=["POST"]),
         Route("/api/v1/cipher/stop", api_cipher_stop, methods=["POST"]),

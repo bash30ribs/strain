@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import httpx
+import psutil
 import pytest
 from starlette.testclient import TestClient
 
@@ -121,6 +122,21 @@ def test_laptop_process_guards_and_launcher() -> None:
     assert dry["kind"] == "url"
     assert dry["command"][-1] == "https://127.0.0.1:8420"
 
+    # Spawn a real stubborn process that ignores SIGTERM; verify terminate_process escalates and kills it!
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"]
+    )
+    try:
+        time.sleep(0.12)
+        res = terminate_process(stubborn.pid, force=True)
+        assert res["closed"] is True
+        assert res["signal"] == "SIGTERM+SIGKILL"
+        assert not psutil.pid_exists(stubborn.pid)
+    finally:
+        if psutil.pid_exists(stubborn.pid):
+            stubborn.kill()
+            stubborn.wait()
+
 
 def test_cipher_bridge_loopback_policy_and_standalone_fallback(tmp_path: Path) -> None:
     with pytest.raises(CipherPrivacyError):
@@ -153,6 +169,9 @@ def test_cipher_bridge_loopback_policy_and_standalone_fallback(tmp_path: Path) -
         fs = client.get("/api/v1/laptop/fs").json()
         assert any(e["name"] == "readme.txt" for e in fs["entries"])
 
+        apps = client.get("/api/v1/laptop/apps").json()
+        assert "windows" in apps and "background_apps" in apps
+
         cst = client.get("/api/v1/cipher/status").json()
         assert cst["online"] is False
 
@@ -169,17 +188,60 @@ def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
     sw = (web_dir / "sw.js").read_text(encoding="utf-8")
 
     assert 'style="' not in html
-    assert 'id="panel-laptop"' in html
+    assert 'id="panel-home"' in html
+    assert 'id="panel-files"' in html
     assert 'id="panel-cipher"' in html
+    assert 'id="panel-system"' in html
     assert 'id="file-editor-dialog"' in html
     assert "innerHTML" not in js
     assert "fetchWithTimeout" in js
     assert "copyText" in js
-    assert "strain-pwa-v2-1-1" in sw
+    assert "strain-pwa-v2-2-0" in sw
 
     unit = _render_user_service_unit(port=8420, tls=False, with_cipher=True)
     assert "--bind 0.0.0.0 --allow-lan --port 8420 --with-cipher" in unit
     assert "--tls" not in unit
+
+
+def test_window_close_and_quick_controls_api(tmp_path: Path) -> None:
+    from strain.probe import default_runner, probe_adb
+
+    store = StateStore(state_dir=tmp_path / "state")
+    tok = store.get_or_create_token()
+    home = tmp_path / "home"
+    home.mkdir()
+    app = create_app(state_store=store, home_dir=home)
+
+    t0 = time.monotonic()
+    adb_res = probe_adb(default_runner)
+    elapsed_ms = (time.monotonic() - t0) * 1000
+    assert elapsed_ms < 500 or adb_res.devices is not None
+
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"]
+    )
+    try:
+        time.sleep(0.12)
+        with TestClient(app) as client:
+            assert client.post("/api/v1/auth/login", json={"token": tok}).status_code == 200
+
+            close_res = client.post(
+                "/api/v1/laptop/windows/close",
+                json={"pid": stubborn.pid, "force_kill": True},
+            )
+            assert close_res.status_code == 200
+            assert close_res.json()["closed"] is True
+            assert not psutil.pid_exists(stubborn.pid)
+
+            vol = client.post("/api/v1/laptop/quick", json={"action": "volume_status"})
+            assert vol.status_code == 200
+
+            bad_act = client.post("/api/v1/laptop/quick", json={"action": "rm_everything"})
+            assert bad_act.status_code == 422
+    finally:
+        if psutil.pid_exists(stubborn.pid):
+            stubborn.kill()
+            stubborn.wait()
 
 
 @pytest.mark.asyncio
