@@ -1375,6 +1375,8 @@ def create_app(
             if path.startswith("/api/"):
                 resp.headers.setdefault("X-Strain-API-Version", API_VERSION)
                 resp.headers.setdefault("Cache-Control", "no-store")
+            elif path in {"/static/app.js", "/static/styles.css", "/sw.js", "/", "/index.html"}:
+                resp.headers["Cache-Control"] = "no-store"
             return resp
 
     routes = [

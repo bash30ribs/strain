@@ -196,7 +196,8 @@ def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
     assert "innerHTML" not in js
     assert "fetchWithTimeout" in js
     assert "copyText" in js
-    assert "strain-pwa-v2-2-0" in sw
+    assert "strain-pwa-v2-2-2" in sw
+    assert "/static/app.js?v=2.2.2" in html
 
     unit = _render_user_service_unit(port=8420, tls=False, with_cipher=True)
     assert "--bind 0.0.0.0 --allow-lan --port 8420 --with-cipher" in unit

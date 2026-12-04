@@ -39,6 +39,29 @@ _LOW_LEVEL_NAMES = {
     "xdg-desktop-portal", "xdg-document-portal", "xdg-permission-store", "dconf-service",
     "gvfsd", "at-spi-bus-launcher", "ssh-agent", "gpg-agent", "polkitd", "sleep",
     "systemd-inhibit", "kworker", "init", "bash", "zsh", "fish", "sh", "uvicorn",
+    "hyprland", "xwayland", "quickshell", "qs", "dockn", "pyrefly", "agy", "waybar",
+    "ags", "mako", "dunst", "fcitx5", "wl-paste", "wl-copy", "python", "python3", "flask",
+    "hypridle", "hyprlock", "swaylock", "ollama",
+}
+
+_PRETTY_CLASSES: dict[str, str] = {
+    "brave-browser": "Brave Browser",
+    "firefox": "Firefox",
+    "google-chrome": "Google Chrome",
+    "chromium": "Chromium",
+    "antigravity-ide": "Antigravity IDE",
+    "code": "VS Code",
+    "code-oss": "VS Code",
+    "kitty": "Kitty Terminal",
+    "alacritty": "Alacritty Terminal",
+    "foot": "Foot Terminal",
+    "thunar": "Thunar Files",
+    "org.gnome.nautilus": "Files",
+    "dolphin": "Dolphin Files",
+    "spotify": "Spotify",
+    "discord": "Discord",
+    "telegramdesktop": "Telegram",
+    "org.telegram.desktop": "Telegram",
 }
 
 
@@ -384,12 +407,15 @@ def _protected_pids() -> set[int]:
     return protected
 
 
-def _friendly_app_name(raw_cls: str, title: str) -> str:
-    cls_clean = raw_cls.strip()
+def _friendly_app_name(app_class: str, title: str) -> str:
+    cls_clean = app_class.strip()
+    low = cls_clean.lower()
+    if low in _PRETTY_CLASSES:
+        return _PRETTY_CLASSES[low]
     if cls_clean:
         pretty = cls_clean.replace("-", " ").replace("_", " ").strip()
-        return pretty[:1].upper() + pretty[1:]
-    return (title.strip() or "Window")[:40]
+        return (pretty[:1].upper() + pretty[1:])[:36]
+    return (title.strip() or "Window")[:36]
 
 
 def list_open_windows() -> list[dict[str, Any]]:
@@ -418,7 +444,7 @@ def list_open_windows() -> list[dict[str, Any]]:
             {
                 "address": addr,
                 "pid": pid,
-                "app": _friendly_app_name(init_title or cls, title),
+                "app": _friendly_app_name(cls or init_title, title),
                 "app_class": cls,
                 "title": title or init_title or cls or "Window",
                 "workspace": ws_name,
@@ -435,6 +461,12 @@ def list_running_apps(limit: int = 25) -> dict[str, Any]:
     """Return user-friendly open desktop windows plus grouped heavy user applications."""
     windows = list_open_windows()
     window_pids = {w["pid"] for w in windows if w.get("pid")}
+    window_classes = {
+        part
+        for w in windows
+        for part in str(w.get("app_class") or "").lower().split("-")
+        if len(part) >= 3
+    } | {str(w.get("app_class") or "").lower() for w in windows if w.get("app_class")}
     current_user = os.environ.get("USER") or ""
     prot = _protected_pids()
 
@@ -453,6 +485,8 @@ def list_running_apps(limit: int = 25) -> dict[str, Any]:
         if current_user and user != current_user:
             continue
         if not name or low in _LOW_LEVEL_NAMES or any(low.startswith(p) for p in ("xdg-", "gvfs", "systemd", "dbus")):
+            continue
+        if low in window_classes or any(wc and (wc in low or low in wc) for wc in window_classes if len(wc) >= 4):
             continue
         mem = float(info.get("memory_percent") or 0.0)
         cpu = float(info.get("cpu_percent") or 0.0)

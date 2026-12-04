@@ -1,9 +1,9 @@
-const CACHE_NAME = 'strain-pwa-v2-2-0';
+const CACHE_NAME = 'strain-pwa-v2-2-2';
 const APP_SHELL = [
   '/',
   '/manifest.webmanifest',
-  '/static/styles.css',
-  '/static/app.js',
+  '/static/styles.css?v=2.2.2',
+  '/static/app.js?v=2.2.2',
   '/static/icon-192.png',
   '/static/icon-512.png',
   '/static/icon.svg',
@@ -38,6 +38,21 @@ self.addEventListener('fetch', (event) => {
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request).catch(() => caches.match('/'))
+    );
+    return;
+  }
+
+  if (url.pathname === '/static/app.js' || url.pathname === '/static/styles.css') {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() => caches.match(request))
     );
     return;
   }
