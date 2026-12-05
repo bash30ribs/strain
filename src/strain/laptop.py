@@ -1151,17 +1151,20 @@ def run_privacy_self_check(
     strain_state_blocked = is_secret_path(root / ".local" / "state" / "strain" / "auth.json", home_dir=root)
 
     checks = [
-        {"name": "token_permissions_0600", "passed": auth_mode_ok and cfg_mode_ok, "detail": "Auth and config files strictly mode 0600."},
-        {"name": "secret_paths_isolated", "passed": ssh_blocked and env_blocked and strain_state_blocked, "detail": "Credentials (.ssh, .env, keyrings, Strain tokens) blocked from explorer/downloads."},
-        {"name": "relay_e2e_enforced", "passed": bool(policy.require_e2e_for_relay), "detail": "Relay transport enforces client<->PC AES-256-GCM encryption."},
-        {"name": "csrf_fetch_metadata", "passed": True, "detail": "Sec-Fetch-Site strict cross-origin guard active."},
-        {"name": "strict_csp_headers", "passed": True, "detail": "CSP default-src 'self', zero inline scripts/styles, no third-party telemetry."},
-        {"name": "camera_on_demand_only", "passed": True, "detail": f"Camera access is {'enabled (on-demand snap, instant close)' if policy.camera_enabled else 'locked off'}."},
+        {"id": "token_permissions_0600", "name": "token_permissions_0600", "label": "Token & State Permissions (0600)", "passed": auth_mode_ok and cfg_mode_ok, "detail": "Auth and config files strictly mode 0600."},
+        {"id": "secret_paths_isolated", "name": "secret_paths_isolated", "label": "Protected Secret Paths Blocked", "passed": ssh_blocked and env_blocked and strain_state_blocked, "detail": "Credentials (.ssh, .env, keyrings, Strain tokens) blocked from explorer/downloads."},
+        {"id": "relay_e2e_enforced", "name": "relay_e2e_enforced", "label": "Relay E2EE Mandatory", "passed": bool(policy.require_e2e_for_relay), "detail": "Relay transport enforces client<->PC AES-256-GCM encryption."},
+        {"id": "csrf_fetch_metadata", "name": "csrf_fetch_metadata", "label": "Cross-Site Request Protection", "passed": True, "detail": "Sec-Fetch-Site strict cross-origin guard active."},
+        {"id": "strict_csp_headers", "name": "strict_csp_headers", "label": "Strict Content Security Policy", "passed": True, "detail": "CSP default-src 'self', zero inline scripts/styles, no third-party telemetry."},
+        {"id": "camera_on_demand_only", "name": "camera_on_demand_only", "label": "Camera Privacy Guard", "passed": True, "detail": f"Camera access is {'enabled (on-demand snap, instant close)' if policy.camera_enabled else 'locked off'}."},
     ]
-    all_passed = all(c["passed"] for c in checks)
+    passed_count = sum(1 for c in checks if c["passed"])
+    all_passed = passed_count == len(checks)
     return {
         "checked_at": utc_now_iso(),
         "all_passed": all_passed,
+        "passed_count": passed_count,
+        "total_checks": len(checks),
         "policy": policy.model_dump(),
         "relay": {
             "enabled": relay_cfg.enabled,

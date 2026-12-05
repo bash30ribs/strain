@@ -85,8 +85,14 @@ def test_privacy_policy_enforcement_and_audit_log(tmp_path: Path, monkeypatch: p
     (home / ".password-store" / "email.gpg").write_bytes(b"gpg")
     (home / ".env").write_text("API_KEY=xyz", encoding="utf-8")
 
-    # Mock lock/unlock commands cleanly.
-    monkeypatch.setattr(laptop_mod.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd in {"loginctl", "hyprlock", "qdeck-brightness"} else None)
+    # Mock lock/unlock commands cleanly (including Popen/os.kill so real hyprlock never runs in tests).
+    monkeypatch.setattr(laptop_mod.shutil, "which", lambda cmd: f"/usr/bin/{cmd}" if cmd in {"loginctl", "hyprlock", "hyprctl", "qdeck-brightness"} else None)
+    monkeypatch.setattr(laptop_mod, "_running_locker_procs", lambda: [])
+    monkeypatch.setattr(
+        laptop_mod.subprocess,
+        "Popen",
+        lambda *a, **k: type("DummyProc", (), {"pid": 99998})(),
+    )
     monkeypatch.setattr(
         laptop_mod.subprocess,
         "run",
@@ -276,12 +282,28 @@ def test_camera_privacy_and_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyP
         assert snap.content == fake_jpeg
 
 
-def test_real_camera_device_if_available() -> None:
-    # Real hardware verification when running locally with /dev/video0 + ffmpeg
-    if not Path("/dev/video0").exists() or not shutil.which("ffmpeg"):
+def test_real_camera_device_if_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Real webcam hardware triggers an optical LED and must be explicitly opt-in (`STRAIN_TEST_REAL_CAMERA=1`).
+    if os.environ.get("STRAIN_TEST_REAL_CAMERA") == "1":
+        if not Path("/dev/video0").exists() or not shutil.which("ffmpeg"):
+            return
+        cams = camera_mod.list_cameras()
+        assert any(c["device"] == "/dev/video0" for c in cams)
+        jpeg, dev = camera_mod.capture_snapshot("/dev/video0")
+        assert dev == "/dev/video0"
+        assert jpeg.startswith(b"\xff\xd8\xff")
+        assert len(jpeg) > 512
         return
-    cams = camera_mod.list_cameras()
-    assert any(c["device"] == "/dev/video0" for c in cams)
+
+    # Otherwise verify capture_snapshot pipeline safely without waking real camera hardware.
+    fake_jpg = b"\xff\xd8\xff\xe0" + b"0" * 600 + b"\xff\xd9"
+    monkeypatch.setattr(camera_mod.shutil, "which", lambda cmd: "/usr/bin/ffmpeg" if cmd == "ffmpeg" else None)
+    monkeypatch.setattr(camera_mod, "validate_camera_device", lambda dev=None: "/dev/video0")
+    monkeypatch.setattr(
+        camera_mod.subprocess,
+        "run",
+        lambda *a, **k: subprocess.CompletedProcess(args=a[0], returncode=0, stdout=fake_jpg, stderr=b""),
+    )
     jpeg, dev = camera_mod.capture_snapshot("/dev/video0")
     assert dev == "/dev/video0"
     assert jpeg.startswith(b"\xff\xd8\xff")

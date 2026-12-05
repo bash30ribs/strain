@@ -544,6 +544,14 @@ function selectTab(tab, moveFocus = false) {
   if (moveFocus) tab.focus();
   tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 
+  stopCameraPeek();
+  const camDlg = document.getElementById('camera-dialog');
+  if (camDlg?.open) camDlg.close('switch-tab');
+  if (targetId !== 'panel-cipher' && state.cipherLoopTimer) {
+    clearInterval(state.cipherLoopTimer);
+    state.cipherLoopTimer = null;
+  }
+
   if (!state.authenticated) return;
   if (targetId === 'panel-home') loadHomeApps();
   else if (targetId === 'panel-files') {
@@ -1667,6 +1675,9 @@ document.getElementById('home-apps-refresh').addEventListener('click', loadHomeA
 
 for (const btn of document.querySelectorAll('.quick-act-btn')) {
   btn.addEventListener('click', async () => {
+    if (btn.dataset.busy === '1') return;
+    btn.dataset.busy = '1';
+    btn.setAttribute('aria-busy', 'true');
     try {
       const res = await api('/api/v1/laptop/quick', {
         method: 'POST',
@@ -1678,6 +1689,9 @@ for (const btn of document.querySelectorAll('.quick-act-btn')) {
       showToast(res.reply || 'Done.');
     } catch (err) {
       showToast(err.message);
+    } finally {
+      delete btn.dataset.busy;
+      btn.removeAttribute('aria-busy');
     }
   });
 }
@@ -2540,6 +2554,18 @@ async function bootstrap() {
     }
   }
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) return;
+  stopCameraPeek();
+  clearInterval(state.cipherLoopTimer);
+  state.cipherLoopTimer = null;
+});
+window.addEventListener('pagehide', () => {
+  stopCameraPeek();
+  clearInterval(state.cipherLoopTimer);
+  state.cipherLoopTimer = null;
+});
 
 bootstrap().catch((err) => {
   openAuthDialog();
