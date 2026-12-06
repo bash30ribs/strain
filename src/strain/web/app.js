@@ -225,11 +225,12 @@ function announce(msg) {
 }
 
 function showToast(message) {
-  if (document.querySelector('dialog[open]')) {
+  if (document.getElementById('auth-dialog')?.open) {
     return;
   }
-  const region = document.getElementById('toast-region');
-  for (const prev of region.querySelectorAll('.toast')) {
+  const openDlg = document.querySelector('dialog[open]');
+  const region = openDlg || document.getElementById('toast-region');
+  for (const prev of document.querySelectorAll('.toast')) {
     prev.remove();
   }
   const id = `toast-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
@@ -300,12 +301,17 @@ async function copyText(text) {
     await navigator.clipboard.writeText(text);
     return;
   }
+  const container = document.querySelector('dialog[open]') || document.body;
   const ta = document.createElement('textarea');
   ta.value = text;
   ta.setAttribute('readonly', '');
   ta.className = 'visually-hidden';
-  document.body.appendChild(ta);
+  container.appendChild(ta);
+  ta.focus();
   ta.select();
+  if (typeof ta.setSelectionRange === 'function') {
+    ta.setSelectionRange(0, text.length);
+  }
   const ok = document.execCommand('copy');
   ta.remove();
   if (!ok) throw new Error('Clipboard copy unavailable on this origin.');
@@ -531,6 +537,12 @@ function initDialogSupport() {
   }
 }
 
+function isDevConsoleVisible() {
+  const cipherPanel = document.getElementById('panel-cipher');
+  const devDetails = cipherPanel?.querySelector(':scope > details');
+  return Boolean(cipherPanel && !cipherPanel.hidden && devDetails?.open);
+}
+
 function selectTab(tab, moveFocus = false) {
   for (const t of tabs) {
     const selected = t === tab;
@@ -547,9 +559,12 @@ function selectTab(tab, moveFocus = false) {
   stopCameraPeek();
   const camDlg = document.getElementById('camera-dialog');
   if (camDlg?.open) camDlg.close('switch-tab');
-  if (targetId !== 'panel-cipher' && state.cipherLoopTimer) {
-    clearInterval(state.cipherLoopTimer);
-    state.cipherLoopTimer = null;
+  if (targetId !== 'panel-cipher') {
+    closeTmuxSocket();
+    if (state.cipherLoopTimer) {
+      clearInterval(state.cipherLoopTimer);
+      state.cipherLoopTimer = null;
+    }
   }
 
   if (!state.authenticated) return;
@@ -560,6 +575,8 @@ function selectTab(tab, moveFocus = false) {
   } else if (targetId === 'panel-cipher') {
     loadCipherPanel();
     loadGitDiff();
+    const sess = document.getElementById('session-select')?.value;
+    if (sess && isDevConsoleVisible()) connectTmuxSocket(sess);
   } else if (targetId === 'panel-system') {
     loadMobileAndWg();
     loadRelayStatus();
@@ -706,7 +723,11 @@ function renderOverview(data) {
       sessSelect.appendChild(opt);
     }
     if (!sessSelect.value) sessSelect.value = data.tmux_sessions[0].name;
-    connectTmuxSocket(sessSelect.value);
+    if (isDevConsoleVisible()) {
+      connectTmuxSocket(sessSelect.value);
+    } else {
+      closeTmuxSocket();
+    }
   }
 }
 
@@ -744,8 +765,12 @@ async function loadHomeApps() {
             class: 'btn secondary',
             text: 'Focus',
             onclick: async () => {
-              await api('/api/v1/laptop/windows/focus', { method: 'POST', body: JSON.stringify({ address: w.address }) });
-              showToast(`Focused ${w.app}`);
+              try {
+                await api('/api/v1/laptop/windows/focus', { method: 'POST', body: JSON.stringify({ address: w.address }) });
+                showToast(`Focused ${w.app}`);
+              } catch (err) {
+                showToast(err.message);
+              }
             },
           })
         );
@@ -761,7 +786,12 @@ async function loadHomeApps() {
             try {
               const res = await api('/api/v1/laptop/windows/close', {
                 method: 'POST',
-                body: JSON.stringify({ address: w.address || null, pid: w.pid || null, app_name: w.app, force_kill: true }),
+                body: JSON.stringify({
+                  address: w.address || null,
+                  pid: w.pid || null,
+                  app_name: w.address ? null : w.app,
+                  force_kill: true,
+                }),
               });
               showToast(res.closed ? `Closed ${w.app}` : `Close sent for ${w.app}`);
               await loadHomeApps();
@@ -1003,6 +1033,9 @@ async function loadPairing(target = state.lastPairTarget) {
   const caLink = document.getElementById('download-ca-link');
   caLink.hidden = !data.ca_available;
   caLink.href = withBase('/api/v1/tls/ca.crt');
+  if (data.target_note) {
+    showToast(data.target_note);
+  }
 }
 
 async function loadWireguard() {
@@ -1034,8 +1067,12 @@ async function loadWireguard() {
       class: 'btn secondary',
       text: 'QR / Config',
       onclick: async () => {
-        const res = await api(`/api/v1/wireguard/peers/${encodeURIComponent(peer.name)}/config`);
-        openArtifactModal(`WireGuard Peer · ${peer.name}`, `${res.address}`, res.config, res.qr_svg);
+        try {
+          const res = await api(`/api/v1/wireguard/peers/${encodeURIComponent(peer.name)}/config`);
+          openArtifactModal(`WireGuard Peer · ${peer.name}`, `${res.address}`, res.config, res.qr_svg);
+        } catch (err) {
+          showToast(err.message);
+        }
       },
     });
     const delBtn = el('button', {
@@ -1044,8 +1081,12 @@ async function loadWireguard() {
       text: 'Remove',
       onclick: async () => {
         if (!(await confirmAction(`Remove WireGuard peer "${peer.name}"?`))) return;
-        await api(`/api/v1/wireguard/peers/${encodeURIComponent(peer.name)}`, { method: 'DELETE' });
-        await loadWireguard();
+        try {
+          await api(`/api/v1/wireguard/peers/${encodeURIComponent(peer.name)}`, { method: 'DELETE' });
+          await loadWireguard();
+        } catch (err) {
+          showToast(err.message);
+        }
       },
     });
     list.appendChild(el('li', { class: 'artifact-item' }, [info, el('div', { class: 'action-row' }, [qrBtn, delBtn])]));
@@ -1094,8 +1135,12 @@ async function loadWol() {
       class: 'btn secondary',
       text: 'Wake',
       onclick: async () => {
-        await api('/api/v1/wol/send', { method: 'POST', body: JSON.stringify({ mac: item.mac }) });
-        showToast(`Sent WoL packet to ${item.mac}`);
+        try {
+          await api('/api/v1/wol/send', { method: 'POST', body: JSON.stringify({ mac: item.mac }) });
+          showToast(`Sent WoL packet to ${item.mac}`);
+        } catch (err) {
+          showToast(err.message);
+        }
       },
     });
     const actions = [sendBtn];
@@ -1106,8 +1151,12 @@ async function loadWol() {
           class: 'btn danger',
           text: 'Delete',
           onclick: async () => {
-            await api(`/api/v1/wol/targets/${encodeURIComponent(item.name)}`, { method: 'DELETE' });
-            await loadWol();
+            try {
+              await api(`/api/v1/wol/targets/${encodeURIComponent(item.name)}`, { method: 'DELETE' });
+              await loadWol();
+            } catch (err) {
+              showToast(err.message);
+            }
           },
         })
       );
@@ -1334,41 +1383,45 @@ async function openLaptopFile(filePath) {
 }
 
 async function loadLaptopProcesses() {
-  const search = document.getElementById('laptop-proc-filter').value.trim();
-  const qs = new URLSearchParams({ limit: '30' });
-  if (search) qs.set('search', search);
-  const data = await api(`/api/v1/laptop/processes?${qs.toString()}`);
   const list = document.getElementById('laptop-proc-list');
-  list.replaceChildren();
-  for (const p of data.processes || []) {
-    const info = el('div', { class: 'item-meta' }, [
-      el('strong', { text: `${p.name} (PID ${p.pid})` }),
-      el('div', { class: 'muted', text: `RAM ${p.memory_percent.toFixed(1)}% · CPU ${p.cpu_percent.toFixed(1)}% · ${p.command}` }),
-    ]);
-    const actions = [];
-    if (p.can_terminate) {
-      const endBtn = el('button', {
-        type: 'button',
-        class: 'btn danger',
-        text: 'End',
-        onclick: async () => {
-          if (!(await confirmAction(`Force-close ${p.name} (PID ${p.pid}) and its child processes?`))) return;
-          endBtn.disabled = true;
-          endBtn.textContent = 'Ending...';
-          try {
-            const res = await api('/api/v1/laptop/processes/kill', { method: 'POST', body: JSON.stringify({ pid: p.pid }) });
-            showToast(res.closed ? `Closed ${p.name} (${p.pid}).` : `Sent signal to ${p.name}.`);
-            await Promise.all([loadLaptopProcesses(), loadHomeApps()]);
-          } catch (err) {
-            endBtn.disabled = false;
-            endBtn.textContent = 'End';
-            showToast(err.message);
-          }
-        },
-      });
-      actions.push(endBtn);
+  try {
+    const search = document.getElementById('laptop-proc-filter').value.trim();
+    const qs = new URLSearchParams({ limit: '30' });
+    if (search) qs.set('search', search);
+    const data = await api(`/api/v1/laptop/processes?${qs.toString()}`);
+    list.replaceChildren();
+    for (const p of data.processes || []) {
+      const info = el('div', { class: 'item-meta' }, [
+        el('strong', { text: `${p.name} (PID ${p.pid})` }),
+        el('div', { class: 'muted', text: `RAM ${p.memory_percent.toFixed(1)}% · CPU ${p.cpu_percent.toFixed(1)}% · ${p.command}` }),
+      ]);
+      const actions = [];
+      if (p.can_terminate) {
+        const endBtn = el('button', {
+          type: 'button',
+          class: 'btn danger',
+          text: 'End',
+          onclick: async () => {
+            if (!(await confirmAction(`Force-close ${p.name} (PID ${p.pid}) and its child processes?`))) return;
+            endBtn.disabled = true;
+            endBtn.textContent = 'Ending...';
+            try {
+              const res = await api('/api/v1/laptop/processes/kill', { method: 'POST', body: JSON.stringify({ pid: p.pid }) });
+              showToast(res.closed ? `Closed ${p.name} (${p.pid}).` : `Sent signal to ${p.name}.`);
+              await Promise.all([loadLaptopProcesses(), loadHomeApps()]);
+            } catch (err) {
+              endBtn.disabled = false;
+              endBtn.textContent = 'End';
+              showToast(err.message);
+            }
+          },
+        });
+        actions.push(endBtn);
+      }
+      list.appendChild(el('li', { class: 'artifact-item' }, [info, el('div', { class: 'action-row' }, actions)]));
     }
-    list.appendChild(el('li', { class: 'artifact-item' }, [info, el('div', { class: 'action-row' }, actions)]));
+  } catch (err) {
+    list.replaceChildren(el('li', { class: 'muted', text: err.message }));
   }
 }
 
@@ -1405,6 +1458,7 @@ async function captureCameraSnapshot() {
   if (state.cameraBusy) return;
   state.cameraBusy = true;
   const pill = document.getElementById('camera-status-pill');
+  const note = document.getElementById('camera-privacy-note');
   pill.textContent = 'Capturing...';
   try {
     const dev = document.getElementById('camera-device-select').value;
@@ -1415,8 +1469,10 @@ async function captureCameraSnapshot() {
     document.getElementById('camera-save-btn').disabled = false;
     const usedDev = headers.get('x-camera-device') || dev || 'camera';
     pill.textContent = state.cameraTimer ? `Live Peek · ${usedDev}` : `Captured · ${usedDev}`;
+    if (note) note.textContent = 'On-demand frame capture only. Camera hardware closes cleanly after each snapshot.';
   } catch (err) {
     pill.textContent = 'Blocked / Error';
+    if (note) note.textContent = err.message;
     stopCameraPeek();
     showToast(err.message);
   } finally {
@@ -1542,8 +1598,12 @@ async function loadFeedback() {
         class: 'btn secondary',
         text: 'Delete',
         onclick: async () => {
-          await api(`/api/v1/feedback/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
-          await loadFeedback();
+          try {
+            await api(`/api/v1/feedback/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+            await loadFeedback();
+          } catch (err) {
+            showToast(err.message);
+          }
         },
       });
       list.appendChild(
@@ -1653,8 +1713,12 @@ document.getElementById('auth-form').addEventListener('submit', async (e) => {
 });
 
 document.getElementById('refresh-btn').addEventListener('click', async () => {
-  await refreshAll();
-  showToast('Refreshed status.');
+  try {
+    await refreshAll();
+    showToast('Refreshed status.');
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 document.getElementById('theme-btn').addEventListener('click', () => {
@@ -1665,10 +1729,14 @@ document.getElementById('theme-btn').addEventListener('click', () => {
 });
 
 document.getElementById('inhibit-btn').addEventListener('click', async () => {
-  const res = await api('/api/v1/inhibit/toggle', { method: 'POST' });
-  document.getElementById('inhibit-btn').setAttribute('aria-checked', res.active ? 'true' : 'false');
-  document.getElementById('inhibit-label').textContent = res.active ? 'Awake: On' : 'Awake: Off';
-  showToast(res.active ? 'Laptop kept awake.' : 'Idle sleep allowed.');
+  try {
+    const res = await api('/api/v1/inhibit/toggle', { method: 'POST' });
+    document.getElementById('inhibit-btn').setAttribute('aria-checked', res.active ? 'true' : 'false');
+    document.getElementById('inhibit-label').textContent = res.active ? 'Awake: On' : 'Awake: Off';
+    showToast(res.active ? 'Laptop kept awake.' : 'Idle sleep allowed.');
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 document.getElementById('home-apps-refresh').addEventListener('click', loadHomeApps);
@@ -1788,7 +1856,7 @@ document.getElementById('snap-view-btn').addEventListener('click', async () => {
       body: JSON.stringify({ action: 'screenshot' }),
     });
     if (res.path) {
-      await openMediaPreview(res.path, res.filename || 'screenshot.png', 'Fresh Screenshot');
+      await openMediaPreview(res.path, res.name || res.filename || 'screenshot.png', 'Fresh Screenshot');
     } else {
       showToast(res.reply || 'Screenshot captured.');
     }
@@ -1830,10 +1898,16 @@ document.getElementById('clipboard-pull-btn').addEventListener('click', async ()
     const res = await api('/api/v1/laptop/clipboard');
     const txt = res.text || '';
     document.getElementById('clipboard-preview').textContent = txt || '(clipboard empty)';
-    if (txt) {
-      document.getElementById('clipboard-input').value = txt;
-      await copyText(txt).catch(() => {});
+    if (!txt) {
+      showToast('Workstation clipboard is empty.');
+      return;
+    }
+    document.getElementById('clipboard-input').value = txt;
+    try {
+      await copyText(txt);
       showToast('Copied workstation clipboard.');
+    } catch {
+      showToast('Loaded workstation clipboard below.');
     }
   } catch (err) {
     showToast(err.message);
@@ -1854,13 +1928,33 @@ document.getElementById('clipboard-form').addEventListener('submit', async (e) =
   }
 });
 
+function ensureBrowseModeUi() {
+  if (state.filesMode === 'browse') return;
+  state.filesMode = 'browse';
+  document.getElementById('files-mode-browse').classList.add('primary');
+  document.getElementById('files-mode-browse').classList.remove('secondary');
+  document.getElementById('files-mode-shots').classList.add('secondary');
+  document.getElementById('files-mode-shots').classList.remove('primary');
+  document.getElementById('laptop-fs-list').hidden = false;
+  document.getElementById('laptop-shots-grid').hidden = true;
+}
+
 document.getElementById('laptop-up-btn').addEventListener('click', () => {
-  if (state.laptopParent) loadLaptopFs(state.laptopParent);
+  if (!state.laptopParent) return;
+  ensureBrowseModeUi();
+  loadLaptopFs(state.laptopParent).catch((err) => showToast(err.message));
 });
-document.getElementById('laptop-refresh-btn').addEventListener('click', () => loadLaptopFs());
-document.getElementById('laptop-hidden-chk').addEventListener('change', () => loadLaptopFs());
+document.getElementById('laptop-refresh-btn').addEventListener('click', () => {
+  if (state.filesMode === 'shots') loadScreenshots().catch((err) => showToast(err.message));
+  else loadLaptopFs().catch((err) => showToast(err.message));
+});
+document.getElementById('laptop-hidden-chk').addEventListener('change', () => {
+  ensureBrowseModeUi();
+  loadLaptopFs().catch((err) => showToast(err.message));
+});
 for (const btn of document.querySelectorAll('.file-shortcut')) {
   btn.addEventListener('click', () => {
+    ensureBrowseModeUi();
     loadLaptopFs(btn.dataset.path).catch((err) => showToast(err.message));
   });
 }
@@ -1914,6 +2008,7 @@ document.getElementById('file-editor-save-btn').addEventListener('click', async 
     await loadLaptopFs();
     showToast('Saved file changes.');
   } catch (err) {
+    document.getElementById('file-editor-note').textContent = err.message;
     showToast(err.message);
   }
 });
@@ -1962,22 +2057,43 @@ document.getElementById('launch-form').addEventListener('submit', async (e) => {
 document.getElementById('launch-shell-btn').addEventListener('click', () => launchTmux(false));
 
 document.getElementById('session-select').addEventListener('change', (e) => {
-  connectTmuxSocket(e.target.value);
+  if (e.target.value) connectTmuxSocket(e.target.value);
+  else closeTmuxSocket();
 });
+
+const devConsoleDetails = document.querySelector('#panel-cipher > details');
+if (devConsoleDetails) {
+  devConsoleDetails.addEventListener('toggle', () => {
+    const sess = document.getElementById('session-select')?.value;
+    if (devConsoleDetails.open && sess && state.authenticated) {
+      connectTmuxSocket(sess);
+    } else if (!devConsoleDetails.open) {
+      closeTmuxSocket();
+    }
+  });
+}
 
 document.getElementById('capture-btn').addEventListener('click', async () => {
   const sess = document.getElementById('session-select').value;
   if (!sess) return;
-  const res = await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}/capture`);
-  document.getElementById('tmux-output').textContent = res.output || '(empty pane)';
+  try {
+    const res = await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}/capture`);
+    document.getElementById('tmux-output').textContent = res.output || '(empty pane)';
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 document.getElementById('kill-session-btn').addEventListener('click', async () => {
   const sess = document.getElementById('session-select').value;
   if (!sess || !(await confirmAction(`Kill tmux session "${sess}"?`))) return;
-  await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}`, { method: 'DELETE' });
-  await refreshAll();
-  showToast(`Killed ${sess}.`);
+  try {
+    await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}`, { method: 'DELETE' });
+    await refreshAll();
+    showToast(`Killed ${sess}.`);
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 for (const btn of document.querySelectorAll('.key-btn')) {
@@ -1995,10 +2111,14 @@ for (const btn of document.querySelectorAll('.key-btn')) {
       }).catch((err) => showToast(err.message));
       return;
     }
-    await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}/keys`, {
-      method: 'POST',
-      body: JSON.stringify({ keys: rawKey || litKey, literal: !rawKey, press_enter: Boolean(litKey) }),
-    });
+    try {
+      await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}/keys`, {
+        method: 'POST',
+        body: JSON.stringify({ keys: rawKey || litKey, literal: !rawKey, press_enter: Boolean(litKey) }),
+      });
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 }
 
@@ -2013,10 +2133,14 @@ document.getElementById('tmux-send-form').addEventListener('submit', async (e) =
     sendTmuxWsPayload({ type: 'keys', keys: text, literal: true, press_enter: true }).catch((err) => showToast(err.message));
     return;
   }
-  await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}/keys`, {
-    method: 'POST',
-    body: JSON.stringify({ keys: text, literal: true, press_enter: true }),
-  });
+  try {
+    await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}/keys`, {
+      method: 'POST',
+      body: JSON.stringify({ keys: text, literal: true, press_enter: true }),
+    });
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 document.getElementById('agy-job-form').addEventListener('submit', async (e) => {
@@ -2028,22 +2152,33 @@ document.getElementById('agy-job-form').addEventListener('submit', async (e) => 
     showToast('Select a Git workspace first.');
     return;
   }
-  const started = await api('/api/v1/agy/run', {
-    method: 'POST',
-    body: JSON.stringify({ workspace, prompt, mode: document.getElementById('launch-mode').value, sandbox: true }),
-  });
-  state.activeJobId = started.job_id;
-  document.getElementById('job-status-pill').textContent = 'running';
-  clearInterval(state.jobTimer);
-  state.jobTimer = setInterval(async () => {
-    const job = await api(`/api/v1/agy/jobs/${encodeURIComponent(state.activeJobId)}`);
-    document.getElementById('job-status-pill').textContent = job.status;
-    document.getElementById('agy-job-output').textContent = job.lines.join('\n') || '(running...)';
-    if (job.status !== 'running') {
-      clearInterval(state.jobTimer);
-      state.jobTimer = null;
-    }
-  }, 1000);
+  try {
+    const started = await api('/api/v1/agy/run', {
+      method: 'POST',
+      body: JSON.stringify({ workspace, prompt, mode: document.getElementById('launch-mode').value, sandbox: true }),
+    });
+    state.activeJobId = started.job_id;
+    document.getElementById('job-status-pill').textContent = 'running';
+    clearInterval(state.jobTimer);
+    state.jobTimer = setInterval(async () => {
+      try {
+        const job = await api(`/api/v1/agy/jobs/${encodeURIComponent(state.activeJobId)}`);
+        document.getElementById('job-status-pill').textContent = job.status;
+        document.getElementById('agy-job-output').textContent = job.lines.join('\n') || '(running...)';
+        if (job.status !== 'running') {
+          clearInterval(state.jobTimer);
+          state.jobTimer = null;
+        }
+      } catch (err) {
+        clearInterval(state.jobTimer);
+        state.jobTimer = null;
+        document.getElementById('job-status-pill').textContent = 'error';
+        showToast(err.message);
+      }
+    }, 1000);
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 document.getElementById('diff-refresh-btn').addEventListener('click', loadGitDiff);
@@ -2052,9 +2187,13 @@ document.getElementById('revert-selected-btn').addEventListener('click', async (
   const paths = [...document.querySelectorAll('#git-files-list input:checked')].map((n) => n.value);
   if (!wsPath || !paths.length) return;
   if (!(await confirmAction(`Revert ${paths.length} selected file(s) back to HEAD?`))) return;
-  await api('/api/v1/git/revert', { method: 'POST', body: JSON.stringify({ workspace: wsPath, paths }) });
-  await loadGitDiff();
-  showToast(`Reverted ${paths.length} file(s).`);
+  try {
+    await api('/api/v1/git/revert', { method: 'POST', body: JSON.stringify({ workspace: wsPath, paths }) });
+    await loadGitDiff();
+    showToast(`Reverted ${paths.length} file(s).`);
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 /* CIPHER Panel + Verify Loop */
@@ -2097,8 +2236,12 @@ function renderCipherLoops(loops) {
           class: 'btn danger',
           text: 'Cancel',
           onclick: async () => {
-            await api(`/api/v1/cipher/loops/${encodeURIComponent(job.id)}/cancel`, { method: 'POST' });
-            await loadCipherLoops();
+            try {
+              await api(`/api/v1/cipher/loops/${encodeURIComponent(job.id)}/cancel`, { method: 'POST' });
+              await loadCipherLoops();
+            } catch (err) {
+              showToast(err.message);
+            }
           },
         })
       );
@@ -2175,8 +2318,12 @@ async function loadCipherPanel() {
               class: 'btn secondary',
               text: 'Run',
               onclick: async () => {
-                const r = await api(`/api/v1/cipher/traps/${encodeURIComponent(key)}/run`, { method: 'POST' });
-                showToast(r.reply || `Ran trap ${key}`);
+                try {
+                  const r = await api(`/api/v1/cipher/traps/${encodeURIComponent(key)}/run`, { method: 'POST' });
+                  showToast(r.reply || `Ran trap ${key}`);
+                } catch (err) {
+                  showToast(err.message);
+                }
               },
             }),
             el('button', {
@@ -2184,8 +2331,12 @@ async function loadCipherPanel() {
               class: 'btn secondary',
               text: 'Close',
               onclick: async () => {
-                const r = await api(`/api/v1/cipher/traps/${encodeURIComponent(key)}/close`, { method: 'POST' });
-                showToast(r.reply || `Closed trap ${key}`);
+                try {
+                  const r = await api(`/api/v1/cipher/traps/${encodeURIComponent(key)}/close`, { method: 'POST' });
+                  showToast(r.reply || `Closed trap ${key}`);
+                } catch (err) {
+                  showToast(err.message);
+                }
               },
             }),
           ]),
@@ -2298,10 +2449,10 @@ document.getElementById('cipher-loop-form').addEventListener('submit', async (e)
 });
 
 /* System controls */
-document.getElementById('pair-target-auto').addEventListener('click', () => loadPairing('auto'));
-document.getElementById('pair-target-relay').addEventListener('click', () => loadPairing('relay'));
-document.getElementById('pair-target-lan').addEventListener('click', () => loadPairing('lan'));
-document.getElementById('pair-target-wg').addEventListener('click', () => loadPairing('wg'));
+document.getElementById('pair-target-auto').addEventListener('click', () => loadPairing('auto').catch((err) => showToast(err.message)));
+document.getElementById('pair-target-relay').addEventListener('click', () => loadPairing('relay').catch((err) => showToast(err.message)));
+document.getElementById('pair-target-lan').addEventListener('click', () => loadPairing('lan').catch((err) => showToast(err.message)));
+document.getElementById('pair-target-wg').addEventListener('click', () => loadPairing('wg').catch((err) => showToast(err.message)));
 
 document.getElementById('relay-config-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -2361,24 +2512,30 @@ const PRIVACY_TOGGLES = [
 
 for (const [elemId, fieldKey] of PRIVACY_TOGGLES) {
   document.getElementById(elemId).addEventListener('change', async (e) => {
+    const chk = e.currentTarget;
     try {
       await api('/api/v1/privacy/policy', {
         method: 'POST',
-        body: JSON.stringify({ [fieldKey]: e.currentTarget.checked }),
+        body: JSON.stringify({ [fieldKey]: chk.checked }),
       });
       await loadPrivacyStatus();
       await loadPrivacyAudit();
       showToast('Updated Privacy Shield.');
     } catch (err) {
+      chk.checked = !chk.checked;
       showToast(err.message);
     }
   });
 }
 
 document.getElementById('privacy-run-check-btn').addEventListener('click', async () => {
-  await loadPrivacyStatus();
-  await loadPrivacyAudit();
-  showToast('Privacy verification completed.');
+  try {
+    await loadPrivacyStatus();
+    await loadPrivacyAudit();
+    showToast('Privacy verification completed.');
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 document.getElementById('privacy-refresh-audit-btn').addEventListener('click', loadPrivacyAudit);
 document.getElementById('feedback-refresh-btn').addEventListener('click', loadFeedback);
@@ -2430,15 +2587,19 @@ document.getElementById('copy-pair-url-btn').addEventListener('click', async () 
 document.getElementById('wg-init-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
-  await api('/api/v1/wireguard/init', {
-    method: 'POST',
-    body: JSON.stringify({
-      endpoint: document.getElementById('wg-endpoint').value.trim(),
-      listen_port: Number(document.getElementById('wg-port').value || 51820),
-    }),
-  });
-  await loadWireguard();
-  showToast('WireGuard server settings updated.');
+  try {
+    await api('/api/v1/wireguard/init', {
+      method: 'POST',
+      body: JSON.stringify({
+        endpoint: document.getElementById('wg-endpoint').value.trim(),
+        listen_port: Number(document.getElementById('wg-port').value || 51820),
+      }),
+    });
+    await loadWireguard();
+    showToast('WireGuard server settings updated.');
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 document.getElementById('wg-peer-form').addEventListener('submit', async (e) => {
@@ -2461,16 +2622,21 @@ document.getElementById('wg-peer-form').addEventListener('submit', async (e) => 
 document.getElementById('wol-add-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
-  await api('/api/v1/wol/targets', {
-    method: 'POST',
-    body: JSON.stringify({
-      name: document.getElementById('wol-name').value.trim(),
-      mac: document.getElementById('wol-mac').value.trim(),
-    }),
-  });
-  e.currentTarget.reset();
-  await loadWol();
-  showToast('Wake-on-LAN target saved.');
+  const form = e.currentTarget;
+  try {
+    await api('/api/v1/wol/targets', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: document.getElementById('wol-name').value.trim(),
+        mac: document.getElementById('wol-mac').value.trim(),
+      }),
+    });
+    form.reset();
+    await loadWol();
+    showToast('Wake-on-LAN target saved.');
+  } catch (err) {
+    showToast(err.message);
+  }
 });
 
 document.getElementById('laptop-procs-refresh').addEventListener('click', loadLaptopProcesses);

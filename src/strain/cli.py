@@ -27,6 +27,7 @@ from strain.crypto_net import (
     render_wireguard_server_conf,
 )
 from strain.laptop import (
+    hydrate_desktop_env,
     launch_app_or_url,
     list_directory,
     list_processes,
@@ -219,6 +220,7 @@ def serve(
     relay: Optional[str] = typer.Option(None, "--relay", help="Connect outbound encrypted tunnel to this relay URL (e.g. https://strain-relay.onrender.com)."),
 ) -> None:
     """Start Strain Mobile PWA & v1 API control server."""
+    hydrate_desktop_env()
     store = StateStore()
     if relay:
         store.configure_relay(relay_url=relay, enabled=True)
@@ -897,11 +899,13 @@ def _render_user_service_unit(port: int = 8420, tls: bool = False, with_cipher: 
     return (
         "[Unit]\n"
         "Description=Strain Sovereign Mobile Workstation Control + CIPHER\n"
-        "After=network-online.target\n"
+        "After=network-online.target graphical-session.target\n"
         "Wants=network-online.target\n\n"
         "[Service]\n"
         "Type=simple\n"
         f"WorkingDirectory={work_dir}\n"
+        'Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"\n'
+        "PassEnvironment=WAYLAND_DISPLAY HYPRLAND_INSTANCE_SIGNATURE DISPLAY XDG_CURRENT_DESKTOP\n"
         f'ExecStart="{py}" -m strain {flags}\n'
         "Restart=on-failure\n"
         "RestartSec=2\n"

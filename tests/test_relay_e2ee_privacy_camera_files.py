@@ -340,8 +340,10 @@ def test_feedback_crud_and_cli_commands(tmp_path: Path, monkeypatch: pytest.Monk
         assert deleted.status_code == 200
         assert client.get("/api/v1/feedback", headers=headers).json()["entries"] == []
 
+    monkeypatch.setenv("STRAIN_STATE_DIR", str(tmp_path / "cli_state"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_cfg"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg_state"))
     runner = CliRunner()
     res_check = runner.invoke(cli_app, ["privacy", "check", "--json"])
     assert res_check.exit_code == 0, res_check.output

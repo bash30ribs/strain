@@ -194,12 +194,14 @@ class CipherBridge:
                 "Could not locate CIPHER directory (`server.py` + `cipher_loop.py`). Set STRAIN_CIPHER_DIR."
             )
 
+        from strain.laptop import desktop_env
+
         parsed = urlparse(self.base_url)
         host = parsed.hostname or "127.0.0.1"
         port = str(parsed.port or 5000)
         py = self._python_for_cipher(cdir)
 
-        env = os.environ.copy()
+        env = desktop_env()
         env["CIPHER_HOST"] = host
         env["CIPHER_PORT"] = port
 

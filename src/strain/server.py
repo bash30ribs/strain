@@ -1114,10 +1114,17 @@ def create_app(
             else (wg_urls[0] if wg_urls and report.wireguard.wg_ips else (lan_urls[0] if lan_urls else adb_url))
         )
         target = request.query_params.get("target", "auto")
-        if target == "relay" and remote_url:
-            preferred = remote_url
-        elif target == "wg" and wg_urls:
-            preferred = wg_urls[0]
+        target_note = None
+        if target == "relay":
+            if remote_url:
+                preferred = remote_url
+            else:
+                target_note = "Remote Relay URL not configured yet. Configure it below first."
+        elif target == "wg":
+            if wg_urls:
+                preferred = wg_urls[0]
+            else:
+                target_note = "WireGuard is not configured yet. Initialize WireGuard below first."
         elif target == "lan" and lan_urls:
             preferred = lan_urls[0]
         elif target == "adb":
@@ -1135,6 +1142,7 @@ def create_app(
                 "relay_enabled": relay_cfg.enabled,
                 "qr_svg": qr_svg,
                 "qr_error": qr_error,
+                "target_note": target_note,
                 "tls_enabled": tls_enabled,
                 "ca_available": ca_cert.is_file(),
                 "adb": report.adb.model_dump(),
@@ -1548,7 +1556,7 @@ def create_app(
                 outcome="allowed",
                 transport=transport,
                 e2e=e2e_used,
-                detail=f"{data.get('length', 0)} chars",
+                detail=f"{len(data.get('text') or '')} chars",
             )
             return _ok_json(data)
         except RuntimeError as exc:
@@ -1573,7 +1581,7 @@ def create_app(
                 outcome="allowed",
                 transport=transport,
                 e2e=e2e_used,
-                detail=f"{data.get('length', 0)} chars",
+                detail=f"{data.get('bytes', 0)} bytes",
             )
             return _ok_json(data)
         except Exception as exc:

@@ -886,10 +886,7 @@ class RelayTunnelClient:
             cfg = self.store.get_relay()
             if not cfg.enabled or not cfg.relay_url or not cfg.device_id or not cfg.agent_secret:
                 self.connected = False
-                try:
-                    await asyncio.wait_for(self._wake_event.wait(), timeout=5.0)
-                except TimeoutError:
-                    pass
+                await self._wake_event.wait()
                 continue
 
             ws_url = build_agent_ws_url(cfg.relay_url, cfg.device_id)

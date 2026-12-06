@@ -292,6 +292,72 @@ def test_window_close_and_quick_controls_api(tmp_path: Path, monkeypatch: pytest
             assert ["/usr/bin/hyprctl", "dispatch", 'hl.dsp.focus({ window = "address:0x1234" })'] in lua_focus_calls
             foc_miss = client.post("/api/v1/laptop/windows/focus", json={"address": "0xdead"})
             assert foc_miss.status_code == 404
+
+            # Verify closing one Antigravity window does NOT kill shared PID or other Antigravity windows!
+            antigravity_pid = 888777
+            open_windows_state = [
+                {"address": "0xaaaa", "pid": antigravity_pid, "class": "antigravity-ide", "title": "Win 1 - Antigravity IDE"},
+                {"address": "0xbbbb", "pid": antigravity_pid, "class": "antigravity-ide", "title": "Win 2 - Antigravity IDE"},
+            ]
+            killed_pids: list[int] = []
+            monkeypatch.setattr(laptop_mod, "_hypr_clients", lambda: list(open_windows_state))
+            monkeypatch.setattr(
+                laptop_mod,
+                "_kill_process_tree",
+                lambda p, force=True: killed_pids.append(p) or ("antigravity-ide", 1, True),
+            )
+
+            def fake_close_run(args, **kw):
+                if len(args) >= 4 and args[2] == "closewindow":
+                    target_addr = args[3].removeprefix("address:")
+                    open_windows_state[:] = [w for w in open_windows_state if w["address"] != target_addr]
+                    return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+            monkeypatch.setattr(laptop_mod.subprocess, "run", fake_close_run)
+            closed_one = client.post(
+                "/api/v1/laptop/windows/close",
+                json={"address": "0xaaaa", "pid": antigravity_pid, "force_kill": True},
+            )
+            assert closed_one.status_code == 200
+            assert closed_one.json()["closed"] is True
+            assert [w["address"] for w in open_windows_state] == ["0xbbbb"]
+            assert killed_pids == []
+
+            # Even if window refuses WM close while another window shares the same PID, shared PID is NOT killed!
+            monkeypatch.setattr(
+                laptop_mod,
+                "_hypr_dispatch",
+                lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="refused"),
+            )
+            shared_res = laptop_mod.close_window_or_app(address="0xbbbb", pid=antigravity_pid, force_kill=True)
+            assert shared_res["closed"] is False
+            assert shared_res["method"] == "window_shared_pid"
+            assert killed_pids == []
+
+            # Verify Shell Here works on non-Git folder inside home_dir and adds window if tmux session exists
+            non_git_dir = home / "Downloads"
+            non_git_dir.mkdir(exist_ok=True)
+            tmux_calls: list[list[str]] = []
+            monkeypatch.setattr("strain.sessions.list_tmux_sessions", lambda: [])
+            monkeypatch.setattr(
+                laptop_mod,
+                "start_tmux_session",
+                lambda name, ws, **kw: tmux_calls.append([name, ws, str(kw.get("require_git"))])
+                or SimpleNamespace(name=name),
+            )
+            term1 = client.post("/api/v1/laptop/terminal", json={"path": str(non_git_dir), "session": "laptop"})
+            assert term1.status_code == 200
+            assert tmux_calls == [["laptop", str(non_git_dir.resolve()), "False"]]
+
+            # Verify antigravity launch alias prefers GUI IDE binary over headless CLI `agy`
+            monkeypatch.setattr(
+                laptop_mod.shutil,
+                "which",
+                lambda cmd: f"/usr/bin/{cmd}" if cmd in {"antigravity-ide", "agy"} else None,
+            )
+            launch_ag = laptop_mod.launch_app_or_url("antigravity", dry_run=True)
+            assert launch_ag["command"] == ["/usr/bin/antigravity-ide"]
     finally:
         if psutil.pid_exists(stubborn.pid):
             stubborn.kill()

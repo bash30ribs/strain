@@ -32,13 +32,13 @@ _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 _APP_ALIASES: dict[str, list[str]] = {
     "terminal": ["kitty", "alacritty", "wezterm", "foot", "gnome-terminal", "konsole", "xterm"],
-    "browser": ["firefox", "brave", "google-chrome", "chromium", "vivaldi"],
-    "chrome": ["google-chrome", "chromium", "brave", "firefox"],
+    "browser": ["firefox", "brave-origin", "brave", "google-chrome", "chromium", "vivaldi"],
+    "chrome": ["google-chrome", "chromium", "brave-origin", "brave", "firefox"],
     "firefox": ["firefox"],
     "files": ["thunar", "dolphin", "nautilus", "nemo", "pcmanfm"],
     "editor": ["code", "codium", "zed", "nvim", "kate", "gedit"],
     "vscode": ["code", "codium"],
-    "antigravity": ["agy", "antigravity"],
+    "antigravity": ["antigravity-ide", "antigravity", "agy"],
 }
 
 _LOW_LEVEL_NAMES = {
@@ -48,11 +48,12 @@ _LOW_LEVEL_NAMES = {
     "systemd-inhibit", "kworker", "init", "bash", "zsh", "fish", "sh", "uvicorn",
     "hyprland", "xwayland", "quickshell", "qs", "dockn", "pyrefly", "agy", "waybar",
     "ags", "mako", "dunst", "fcitx5", "wl-paste", "wl-copy", "python", "python3", "flask",
-    "hypridle", "hyprlock", "swaylock", "ollama",
+    "hypridle", "hyprlock", "swaylock", "ollama", "chrome_crashpad", "chrome_crashpad_handler",
 }
 
 _PRETTY_CLASSES: dict[str, str] = {
     "brave-browser": "Brave Browser",
+    "brave-origin": "Brave Browser",
     "firefox": "Firefox",
     "google-chrome": "Google Chrome",
     "chromium": "Chromium",
@@ -70,6 +71,67 @@ _PRETTY_CLASSES: dict[str, str] = {
     "telegramdesktop": "Telegram",
     "org.telegram.desktop": "Telegram",
 }
+
+
+def desktop_env() -> dict[str, str]:
+    """Return process environment hydrated with Wayland, Hyprland, X11, and `~/.local/bin`."""
+    env = os.environ.copy()
+    try:
+        uid = os.getuid()
+    except AttributeError:
+        uid = None
+
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or (f"/run/user/{uid}" if uid is not None else "")
+    if runtime_dir and Path(runtime_dir).is_dir():
+        env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+        rt_path = Path(runtime_dir)
+
+        if not env.get("WAYLAND_DISPLAY"):
+            try:
+                sockets = sorted(
+                    p for p in rt_path.iterdir()
+                    if p.name.startswith("wayland-") and not p.name.endswith(".lock") and "-awww" not in p.name and p.is_socket()
+                )
+                if sockets:
+                    env["WAYLAND_DISPLAY"] = sockets[0].name
+            except OSError:
+                pass
+
+        if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            hypr_dir = rt_path / "hypr"
+            if hypr_dir.is_dir():
+                try:
+                    cands = [
+                        d for d in hypr_dir.iterdir()
+                        if d.is_dir() and (d / ".socket.sock").exists()
+                    ]
+                    if cands:
+                        cands.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+                        env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+                except OSError:
+                    pass
+
+    if not env.get("DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+        env["DISPLAY"] = ":0"
+
+    local_bin = Path.home() / ".local" / "bin"
+    cur_path = env.get("PATH", "")
+    if cur_path and local_bin.is_dir():
+        parts = cur_path.split(os.pathsep)
+        if str(local_bin) not in parts:
+            env["PATH"] = f"{local_bin}{os.pathsep}{cur_path}"
+
+    return env
+
+
+def hydrate_desktop_env() -> None:
+    """Populate `os.environ` with detected Wayland/Hyprland/`~/.local/bin` entries at startup."""
+    hydrated = desktop_env()
+    for key in ("XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "DISPLAY"):
+        if key in hydrated and not os.environ.get(key):
+            os.environ[key] = hydrated[key]
+    if hydrated.get("PATH") and hydrated["PATH"] != os.environ.get("PATH"):
+        os.environ["PATH"] = hydrated["PATH"]
 
 
 class LaptopPathError(ValueError):
@@ -369,12 +431,31 @@ def open_terminal_in_dir(
     home_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Start or attach a persistent tmux shell in any safe folder inside *home_dir*."""
+    from strain.sessions import list_tmux_sessions, validate_session_name
+
     target = resolve_home_path(raw_path, home_dir=home_dir)
     if not target.is_dir():
         raise LaptopPathError(f"Not a directory: {target}")
     if is_secret_path(target, home_dir=home_dir):
         raise LaptopPermissionError("Cannot launch shell directly inside protected credential directory.")
-    started = start_tmux_session(session_name, str(target))
+
+    sess = validate_session_name(session_name)
+    if any(s.name == sess for s in list_tmux_sessions()):
+        tmux = shutil.which("tmux")
+        if not tmux:
+            raise FileNotFoundError("tmux is not installed. Install with: sudo pacman -S tmux")
+        proc = subprocess.run(
+            [tmux, "new-window", "-t", sess, "-c", str(target)],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr.strip() or f"Failed to open tmux window in '{sess}'.")
+        return {"session": sess, "path": str(target)}
+
+    started = start_tmux_session(sess, str(target), require_git=False, home_dir=home_dir)
     return {"session": started.name, "path": str(target)}
 
 
@@ -421,7 +502,14 @@ def _hypr_clients() -> list[dict[str, Any]]:
     if not hyprctl:
         return []
     try:
-        proc = subprocess.run([hyprctl, "clients", "-j"], capture_output=True, text=True, timeout=2.5, check=False)
+        proc = subprocess.run(
+            [hyprctl, "clients", "-j"],
+            capture_output=True,
+            text=True,
+            env=desktop_env(),
+            timeout=2.5,
+            check=False,
+        )
         if proc.returncode != 0:
             return []
         data = json.loads(proc.stdout or "[]")
@@ -541,10 +629,12 @@ def _hypr_dispatch(
     timeout: float = 3.0,
 ) -> subprocess.CompletedProcess[str]:
     """Run a Hyprland dispatcher, falling back cleanly to `hl.dsp.*` on Lua-configured Hyprland."""
+    env = desktop_env()
     proc = subprocess.run(
         [hyprctl, "dispatch", dispatcher, arg],
         capture_output=True,
         text=True,
+        env=env,
         timeout=timeout,
         check=False,
     )
@@ -554,6 +644,7 @@ def _hypr_dispatch(
             [hyprctl, "dispatch", lua_expr],
             capture_output=True,
             text=True,
+            env=env,
             timeout=timeout,
             check=False,
         )
@@ -658,16 +749,16 @@ def close_window_or_app(
             if str(c.get("address") or "").lower() == addr.lower() and c.get("pid"):
                 target_pids.append(int(c["pid"]))
         if hyprctl:
-            _hypr_dispatch(
+            proc = _hypr_dispatch(
                 hyprctl,
                 "closewindow",
                 f"address:{addr}",
                 f'hl.dsp.window.close("address:{addr}")',
                 timeout=3.0,
             )
-            closed_addrs.append(addr)
-
-    if app_name:
+            if proc.returncode == 0:
+                closed_addrs.append(addr)
+    elif app_name:
         needle = app_name.strip().lower()
         for c in _hypr_clients():
             hay = " ".join(
@@ -676,14 +767,15 @@ def close_window_or_app(
             addr = str(c.get("address") or "")
             if needle in hay and addr and _SAFE_HYPR_ADDR_RE.match(addr):
                 if hyprctl:
-                    _hypr_dispatch(
+                    proc = _hypr_dispatch(
                         hyprctl,
                         "closewindow",
                         f"address:{addr}",
                         f'hl.dsp.window.close("address:{addr}")',
                         timeout=3.0,
                     )
-                    closed_addrs.append(addr)
+                    if proc.returncode == 0:
+                        closed_addrs.append(addr)
                 if c.get("pid"):
                     target_pids.append(int(c["pid"]))
 
@@ -699,7 +791,7 @@ def close_window_or_app(
             )
 
     if closed_addrs:
-        deadline = time.monotonic() + 1.0
+        deadline = time.monotonic() + 2.5
         while time.monotonic() < deadline:
             remaining = {str(c.get("address") or "").lower() for c in _hypr_clients()}
             if all(a.lower() not in remaining for a in closed_addrs):
@@ -707,14 +799,21 @@ def close_window_or_app(
             time.sleep(0.15)
 
     # Graceful window close timed out or headless/grouped process requested: terminate process tree cleanly
+    closed_set = {a.lower() for a in closed_addrs}
+    shared_pids = {
+        int(c["pid"])
+        for c in _hypr_clients()
+        if str(c.get("address") or "").lower() not in closed_set and c.get("pid")
+    } if address else set()
+
     unique_pids = []
     prot = _protected_pids()
     for p in target_pids:
-        if p > 1 and p not in prot and p not in unique_pids:
+        if p > 1 and p not in prot and p not in shared_pids and p not in unique_pids:
             unique_pids.append(p)
 
     # Also match user processes by app_name if no PID came from windows
-    if app_name and not unique_pids:
+    if app_name and not address and not unique_pids:
         needle = app_name.strip().lower()
         current_user = os.environ.get("USER") or ""
         for pr in psutil.process_iter(["pid", "name", "username"]):
@@ -746,6 +845,8 @@ def close_window_or_app(
             return {"closed": True, "method": "process_escalation", "addresses": closed_addrs, "killed": killed_names}
 
     if not any_closed and not unique_pids:
+        if address and shared_pids:
+            return {"closed": False, "method": "window_shared_pid", "addresses": closed_addrs, "pid": pid}
         raise FileNotFoundError("No matching open window or user process found to close.")
 
     return {"closed": any_closed, "method": "process", "addresses": closed_addrs, "killed": killed_names}
@@ -776,7 +877,7 @@ def terminate_process(pid: int, *, force: bool = True) -> dict[str, Any]:
 def _read_pipewire_volume() -> dict[str, Any]:
     wpctl = shutil.which("wpctl")
     if wpctl:
-        proc = subprocess.run([wpctl, "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, timeout=2.0, check=False)
+        proc = subprocess.run([wpctl, "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, env=desktop_env(), timeout=2.0, check=False)
         if proc.returncode == 0 and proc.stdout.strip():
             m = re.search(r"Volume:\s*([0-9.]+)", proc.stdout)
             vol = round(float(m.group(1)) * 100) if m else None
@@ -833,10 +934,11 @@ def _lock_workstation() -> dict[str, Any]:
     if active:
         names = sorted({(p.info.get("name") or "locker").lower() for p in active})
         return {"action": "lock", "locked": True, "lockers": names, "reply": f"Workstation already locked ({', '.join(names)})."}
+    env = desktop_env()
     for tool in _LOCKER_BINARIES:
         hit = shutil.which(tool)
         if hit:
-            subprocess.Popen([hit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            subprocess.Popen([hit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, start_new_session=True)
             return {"action": "lock", "locked": True, "lockers": [tool], "reply": f"Locked workstation ({tool})."}
     if _run_loginctl_session_action("lock-session"):
         return {"action": "lock", "locked": True, "lockers": ["loginctl"], "reply": "Screen lock requested."}
@@ -854,12 +956,13 @@ def _unlock_workstation() -> dict[str, Any]:
             continue
 
     logind_ok = _run_loginctl_session_action("unlock-session")
+    env = desktop_env()
     hyprctl = shutil.which("hyprctl")
     if hyprctl:
-        _hypr_dispatch(hyprctl, "dpms", "on", 'hl.dsp.dpms("on")', timeout=1.5)
+        _hypr_dispatch(hyprctl, "dpms", "on", 'hl.dsp.dpms({action = "on"})', timeout=1.5)
     qbright = shutil.which("qdeck-brightness")
     if qbright:
-        subprocess.run([qbright, "--wake", "--no-osd", "--quiet"], capture_output=True, timeout=2.0, check=False)
+        subprocess.run([qbright, "--wake", "--no-osd", "--quiet"], capture_output=True, env=env, timeout=2.0, check=False)
 
     if not unlocked and not logind_ok:
         raise FileNotFoundError("No Wayland/logind session unlock mechanism found.")
@@ -876,14 +979,15 @@ def _unlock_workstation() -> dict[str, Any]:
 def quick_control(action: str, *, home_dir: Path | None = None) -> dict[str, Any]:
     """Execute instant safe one-tap mobile laptop controls (audio, lock/unlock, screenshot)."""
     act = (action or "").strip().lower()
+    env = desktop_env()
     wpctl = shutil.which("wpctl")
     pactl = shutil.which("pactl")
 
     if act == "mute_toggle":
         if wpctl:
-            subprocess.run([wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], capture_output=True, timeout=2.0, check=False)
+            subprocess.run([wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], capture_output=True, env=env, timeout=2.0, check=False)
         elif pactl:
-            subprocess.run([pactl, "set-sink-mute", "@DEFAULT_SINK@", "toggle"], capture_output=True, timeout=2.0, check=False)
+            subprocess.run([pactl, "set-sink-mute", "@DEFAULT_SINK@", "toggle"], capture_output=True, env=env, timeout=2.0, check=False)
         else:
             raise FileNotFoundError("Neither wpctl nor pactl is installed.")
         info = _read_pipewire_volume()
@@ -893,10 +997,10 @@ def quick_control(action: str, *, home_dir: Path | None = None) -> dict[str, Any
         step = "5%+" if act == "vol_up" else "5%-"
         if wpctl:
             cmd = [wpctl, "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", step]
-            subprocess.run(cmd, capture_output=True, timeout=2.0, check=False)
+            subprocess.run(cmd, capture_output=True, env=env, timeout=2.0, check=False)
         elif pactl:
             delta = "+5%" if act == "vol_up" else "-5%"
-            subprocess.run([pactl, "set-sink-volume", "@DEFAULT_SINK@", delta], capture_output=True, timeout=2.0, check=False)
+            subprocess.run([pactl, "set-sink-volume", "@DEFAULT_SINK@", delta], capture_output=True, env=env, timeout=2.0, check=False)
         else:
             raise FileNotFoundError("Neither wpctl nor pactl is installed.")
         info = _read_pipewire_volume()
@@ -917,7 +1021,7 @@ def quick_control(action: str, *, home_dir: Path | None = None) -> dict[str, Any
         pics = root / "Pictures"
         out_dir = shots if shots.is_dir() else (pics if pics.is_dir() else root)
         out_file = out_dir / f"strain-shot-{int(time.time())}.png"
-        proc = subprocess.run([grim, str(out_file)], capture_output=True, text=True, timeout=4.0, check=False)
+        proc = subprocess.run([grim, str(out_file)], capture_output=True, text=True, env=env, timeout=4.0, check=False)
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip() or "grim screenshot failed.")
         return {"action": act, "path": str(out_file), "name": out_file.name, "reply": f"Saved screenshot {out_file.name}"}
@@ -927,13 +1031,13 @@ def quick_control(action: str, *, home_dir: Path | None = None) -> dict[str, Any
         bctl = shutil.which("brightnessctl")
         step = "+10" if act == "brightness_up" else "-10"
         if qbright:
-            subprocess.run([qbright, "--no-osd", "--quiet", "--delta", step], capture_output=True, timeout=2.5, check=False)
-            cur = subprocess.run([qbright], capture_output=True, text=True, timeout=2.0, check=False)
+            subprocess.run([qbright, "--no-osd", "--quiet", "--delta", step], capture_output=True, env=env, timeout=2.5, check=False)
+            cur = subprocess.run([qbright], capture_output=True, text=True, env=env, timeout=2.0, check=False)
             pct = cur.stdout.strip() or "?"
             return {"action": act, "brightness": pct, "reply": f"Brightness {pct}%"}
         if bctl:
             delta_arg = "10%+" if act == "brightness_up" else "10%-"
-            subprocess.run([bctl, "set", delta_arg], capture_output=True, timeout=2.0, check=False)
+            subprocess.run([bctl, "set", delta_arg], capture_output=True, env=env, timeout=2.0, check=False)
             return {"action": act, "reply": f"Adjusted brightness ({delta_arg})"}
         raise FileNotFoundError("Neither qdeck-brightness nor brightnessctl is installed.")
 
@@ -942,8 +1046,13 @@ def quick_control(action: str, *, home_dir: Path | None = None) -> dict[str, Any
         if not playerctl:
             raise FileNotFoundError("`playerctl` is not installed.")
         sub = {"media_play_pause": "play-pause", "media_next": "next", "media_prev": "previous"}[act]
-        subprocess.run([playerctl, sub], capture_output=True, timeout=2.0, check=False)
-        return {"action": act, "reply": f"Media: {sub}"}
+        proc = subprocess.run([playerctl, sub], capture_output=True, text=True, env=env, timeout=2.0, check=False)
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "").strip()
+            if "no players" in err_msg.lower():
+                return {"action": act, "active": False, "reply": "No active media player."}
+            raise RuntimeError(err_msg or f"Media control failed ({sub}).")
+        return {"action": act, "active": True, "reply": f"Media: {sub}"}
 
     if act == "volume_status":
         return {"action": act, **_read_pipewire_volume()}
@@ -1101,11 +1210,12 @@ def _decode_clip_stdout(stdout: bytes | str | None) -> tuple[str, bool]:
 
 def get_clipboard_text() -> dict[str, Any]:
     """Read current Wayland/X11 clipboard text safely with truncation limit."""
+    env = desktop_env()
     for tool, args in (("wl-paste", ["--no-newline"]), ("xclip", ["-o", "-selection", "clipboard"])):
         exe = shutil.which(tool)
         if not exe:
             continue
-        proc = subprocess.run([exe, *args], capture_output=True, timeout=2.0, check=False)
+        proc = subprocess.run([exe, *args], capture_output=True, env=env, timeout=2.0, check=False)
         if proc.returncode == 0:
             text, truncated = _decode_clip_stdout(proc.stdout)
             return {"available": True, "text": text, "truncated": truncated}
@@ -1119,11 +1229,25 @@ def set_clipboard_text(text: str) -> dict[str, Any]:
     encoded = payload.encode("utf-8")
     if len(encoded) > MAX_CLIPBOARD_BYTES:
         raise LaptopPathError(f"Clipboard payload exceeds {MAX_CLIPBOARD_BYTES} bytes.")
+    env = desktop_env()
     for tool, args in (("wl-copy", []), ("xclip", ["-selection", "clipboard"])):
         exe = shutil.which(tool)
         if not exe:
             continue
-        subprocess.run([exe, *args], input=payload, text=True, capture_output=True, timeout=2.0, check=False)
+        # wl-copy forks a background selection owner that keeps stdout/stderr FDs open;
+        # redirect them to DEVNULL so subprocess.run returns immediately once stdin closes.
+        proc = subprocess.run(
+            [exe, *args],
+            input=payload,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"{tool} exited with code {proc.returncode}.")
         return {"copied": True, "bytes": len(encoded)}
     raise FileNotFoundError("Neither `wl-copy` nor `xclip` is installed.")
 
@@ -1255,6 +1379,7 @@ def launch_app_or_url(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,
+        env=desktop_env(),
         start_new_session=True,
     )
     return {"launched": True, "dry_run": False, "kind": kind, "target": raw, "pid": proc.pid, "command": cmd}
