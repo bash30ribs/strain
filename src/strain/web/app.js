@@ -217,8 +217,10 @@ function setQrImage(imgEl, svgText) {
 
 function announce(msg) {
   if (typeof document.ariaNotify === 'function') {
-    document.ariaNotify(msg);
-    return;
+    try {
+      document.ariaNotify(msg);
+      return;
+    } catch {}
   }
   const region = document.getElementById('aria-announcer');
   if (region) region.textContent = msg;
@@ -250,7 +252,7 @@ function showToast(message) {
   region.appendChild(toast);
 
   if (typeof toast.showPopover === 'function') {
-    toast.showPopover();
+    try { toast.showPopover(); } catch { toast.classList.add(':popover-open'); }
   } else {
     toast.classList.add(':popover-open');
   }
@@ -554,7 +556,7 @@ function selectTab(tab, moveFocus = false) {
     p.hidden = p.id !== targetId;
   }
   if (moveFocus) tab.focus();
-  tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  try { tab.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
 
   stopCameraPeek();
   const camDlg = document.getElementById('camera-dialog');
@@ -1247,120 +1249,130 @@ function setFilesMode(mode) {
 }
 
 async function loadScreenshots() {
-  const data = await api('/api/v1/laptop/screenshots');
   const grid = document.getElementById('laptop-shots-grid');
-  grid.replaceChildren();
-  document.getElementById('laptop-path-pill').textContent = `Screenshots (${data.count || 0})`;
-  const shots = data.screenshots || [];
-  if (!shots.length) {
-    grid.appendChild(el('li', { class: 'muted', text: 'No screenshots found yet. Tap Screenshot or Snap & View on Home.' }));
-    return;
-  }
-  for (const shot of shots) {
-    const thumb = el('img', { class: 'gallery-thumb', alt: shot.name, hidden: true });
-    const title = el('strong', { text: shot.name });
-    const meta = el('div', { class: 'muted', text: `${formatBytes(shot.size)} · ${shot.modified_at}` });
-    const loadBtn = el('button', {
-      type: 'button',
-      class: 'btn secondary',
-      text: 'Preview',
-      onclick: async () => {
-        try {
-          const { blob } = await apiBlob(`/api/v1/laptop/file/raw?path=${encodeURIComponent(shot.path)}`, { timeoutMs: 25000 });
-          setMediaImageUrl(thumb, blob);
-          loadBtn.textContent = 'Expand';
-          loadBtn.onclick = () => openMediaPreview(shot.path, shot.name, `${formatBytes(shot.size)} · ${shot.modified_at}`);
-        } catch (err) {
-          showToast(err.message);
-        }
-      },
-    });
-    const dlBtn = el('button', {
-      type: 'button',
-      class: 'btn secondary',
-      text: 'Download',
-      onclick: () => downloadLaptopFile(shot.path, shot.name),
-    });
-    grid.appendChild(
-      el('li', { class: 'gallery-card' }, [
-        thumb,
-        title,
-        meta,
-        el('div', { class: 'action-row' }, [loadBtn, dlBtn]),
-      ])
-    );
+  try {
+    const data = await api('/api/v1/laptop/screenshots');
+    grid.replaceChildren();
+    document.getElementById('laptop-path-pill').textContent = `Screenshots (${data.count || 0})`;
+    const shots = data.screenshots || [];
+    if (!shots.length) {
+      grid.appendChild(el('li', { class: 'muted', text: 'No screenshots found yet. Tap Screenshot or Snap & View on Home.' }));
+      return;
+    }
+    for (const shot of shots) {
+      const thumb = el('img', { class: 'gallery-thumb', alt: shot.name, hidden: true });
+      const title = el('strong', { text: shot.name });
+      const meta = el('div', { class: 'muted', text: `${formatBytes(shot.size)} · ${shot.modified_at}` });
+      const loadBtn = el('button', {
+        type: 'button',
+        class: 'btn secondary',
+        text: 'Preview',
+        onclick: async () => {
+          try {
+            const { blob } = await apiBlob(`/api/v1/laptop/file/raw?path=${encodeURIComponent(shot.path)}`, { timeoutMs: 25000 });
+            setMediaImageUrl(thumb, blob);
+            loadBtn.textContent = 'Expand';
+            loadBtn.onclick = () => openMediaPreview(shot.path, shot.name, `${formatBytes(shot.size)} · ${shot.modified_at}`);
+          } catch (err) {
+            showToast(err.message);
+          }
+        },
+      });
+      const dlBtn = el('button', {
+        type: 'button',
+        class: 'btn secondary',
+        text: 'Download',
+        onclick: () => downloadLaptopFile(shot.path, shot.name),
+      });
+      grid.appendChild(
+        el('li', { class: 'gallery-card' }, [
+          thumb,
+          title,
+          meta,
+          el('div', { class: 'action-row' }, [loadBtn, dlBtn]),
+        ])
+      );
+    }
+  } catch (err) {
+    grid.replaceChildren(el('li', { class: 'muted', text: err.message || 'Unable to load screenshots.' }));
+    showToast(err.message);
   }
 }
 
 async function loadLaptopFs(pathOverride = state.laptopPath) {
-  const hidden = document.getElementById('laptop-hidden-chk').checked ? '1' : '0';
-  const qs = new URLSearchParams({ hidden });
-  if (pathOverride) qs.set('path', pathOverride);
-  const data = await api(`/api/v1/laptop/fs?${qs.toString()}`);
-  state.laptopPath = data.path;
-  state.laptopParent = data.parent;
-  document.getElementById('laptop-path-pill').textContent = data.path;
-  document.getElementById('laptop-up-btn').disabled = !data.parent;
-
-  const crumbs = document.getElementById('laptop-breadcrumbs');
-  crumbs.replaceChildren();
-  const bcList = data.breadcrumbs || [];
-  bcList.forEach((c, idx) => {
-    const btn = el('button', {
-      type: 'button',
-      class: 'crumb-btn',
-      text: c.name,
-      onclick: () => loadLaptopFs(c.path),
-    });
-    if (idx === bcList.length - 1) btn.setAttribute('aria-current', 'page');
-    crumbs.appendChild(el('li', {}, [btn]));
-  });
-
   const list = document.getElementById('laptop-fs-list');
-  list.replaceChildren();
-  if (!data.entries.length) {
-    list.appendChild(el('li', { class: 'muted', text: 'Folder is empty.' }));
-    return;
-  }
-  for (const entry of data.entries) {
-    const label = entry.is_dir ? `📁 ${entry.name}` : `📄 ${entry.name}`;
-    const sub = entry.blocked
-      ? 'Protected credential/key (locked)'
-      : `${entry.is_dir ? 'Folder' : formatBytes(entry.size)} · ${entry.modified_at || ''}`;
-    const info = el('div', { class: 'item-meta' }, [
-      el('strong', { text: label }),
-      el('div', { class: 'muted', text: sub }),
-    ]);
-    const actions = [];
-    if (!entry.blocked) {
-      if (entry.is_dir) {
-        actions.push(
-          el('button', {
-            type: 'button',
-            class: 'btn secondary',
-            text: 'Open',
-            onclick: () => loadLaptopFs(entry.path),
-          })
-        );
-      } else {
-        const isImg = isImageFilename(entry.name);
-        actions.push(
-          el('button', {
-            type: 'button',
-            class: 'btn secondary',
-            text: isImg ? 'View Image' : 'View / Edit',
-            onclick: () => (isImg ? openMediaPreview(entry.path, entry.name, formatBytes(entry.size)) : openLaptopFile(entry.path)),
-          }),
-          el('button', {
-            type: 'button',
-            class: 'btn secondary',
-            text: 'Download',
-            onclick: () => downloadLaptopFile(entry.path, entry.name),
-          })
-        );
-      }
+  try {
+    const hidden = document.getElementById('laptop-hidden-chk').checked ? '1' : '0';
+    const qs = new URLSearchParams({ hidden });
+    if (pathOverride) qs.set('path', pathOverride);
+    const data = await api(`/api/v1/laptop/fs?${qs.toString()}`);
+    state.laptopPath = data.path;
+    state.laptopParent = data.parent;
+    document.getElementById('laptop-path-pill').textContent = data.path;
+    document.getElementById('laptop-up-btn').disabled = !data.parent;
+
+    const crumbs = document.getElementById('laptop-breadcrumbs');
+    crumbs.replaceChildren();
+    const bcList = data.breadcrumbs || [];
+    bcList.forEach((c, idx) => {
+      const btn = el('button', {
+        type: 'button',
+        class: 'crumb-btn',
+        text: c.name,
+        onclick: () => loadLaptopFs(c.path),
+      });
+      if (idx === bcList.length - 1) btn.setAttribute('aria-current', 'page');
+      crumbs.appendChild(el('li', {}, [btn]));
+    });
+
+    list.replaceChildren();
+    if (!data.entries.length) {
+      list.appendChild(el('li', { class: 'muted', text: 'Folder is empty.' }));
+      return;
     }
-    list.appendChild(el('li', { class: 'artifact-item' }, [info, el('div', { class: 'action-row' }, actions)]));
+    for (const entry of data.entries) {
+      const label = entry.is_dir ? `📁 ${entry.name}` : `📄 ${entry.name}`;
+      const sub = entry.blocked
+        ? 'Protected credential/key (locked)'
+        : `${entry.is_dir ? 'Folder' : formatBytes(entry.size)} · ${entry.modified_at || ''}`;
+      const info = el('div', { class: 'item-meta' }, [
+        el('strong', { text: label }),
+        el('div', { class: 'muted', text: sub }),
+      ]);
+      const actions = [];
+      if (!entry.blocked) {
+        if (entry.is_dir) {
+          actions.push(
+            el('button', {
+              type: 'button',
+              class: 'btn secondary',
+              text: 'Open',
+              onclick: () => loadLaptopFs(entry.path),
+            })
+          );
+        } else {
+          const isImg = isImageFilename(entry.name);
+          actions.push(
+            el('button', {
+              type: 'button',
+              class: 'btn secondary',
+              text: isImg ? 'View Image' : 'View / Edit',
+              onclick: () => (isImg ? openMediaPreview(entry.path, entry.name, formatBytes(entry.size)) : openLaptopFile(entry.path)),
+            }),
+            el('button', {
+              type: 'button',
+              class: 'btn secondary',
+              text: 'Download',
+              onclick: () => downloadLaptopFile(entry.path, entry.name),
+            })
+          );
+        }
+      }
+      list.appendChild(el('li', { class: 'artifact-item' }, [info, el('div', { class: 'action-row' }, actions)]));
+    }
+  } catch (err) {
+    list.replaceChildren(el('li', { class: 'muted', text: err.message || 'Unable to access laptop files.' }));
+    showToast(err.message);
   }
 }
 
