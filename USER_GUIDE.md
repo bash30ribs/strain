@@ -6,18 +6,18 @@ Version: **Strain v2.0.0** (API `v1`, WebSocket `strain-ws-v1`) · **CIPHER v3.0
 
 ## 1. Product Overview
 
-Modern engineers and operators frequently need full control over their workstation while traveling or away from their desk — without entrusting source code, SSH keys, or prompts to third-party cloud relays, proprietary mesh VPNs, or external LLM providers.
+Modern engineers and operators need access to their workstation while away from their desk. Strain offers direct USB, local-network, and WireGuard paths that do not require a relay, plus an optional relay path for networks where direct access is impractical.
 
-Together, **Strain** and **CIPHER** deliver a complete, self-hosted workstation platform that can be deployed **either independently or integrated**:
+Together, **Strain** and **CIPHER** provide a mobile-first Linux workstation control plane and optional local AI workflow. They can be deployed **independently or integrated**:
 
-- **Strain (Remote Sovereign Control Plane)**: Turns any phone browser into an installable PWA control center over USB (`adb reverse`), local Wi-Fi (self-signed ECDSA TLS + QR pairing), or cellular data (self-hosted WireGuard split tunnel). Provides remote access to the laptop's filesystem, processes, user services, GUI/URL launcher, live `tmux` shells, Git diff/revert, Wake-on-LAN, and the CIPHER bridge.
+- **Strain (Mobile Workstation Control Plane)**: Turns a phone browser into an installable PWA control center over USB (`adb reverse`), local Wi-Fi (self-signed ECDSA TLS + QR pairing), or cellular data (WireGuard). Provides remote access to the laptop's filesystem, processes, user services, GUI/URL launcher, live `tmux` shells, Git diff/revert, Wake-on-LAN, and the CIPHER bridge.
 - **CIPHER (On-Device Jarvis & Autonomous Build-Verify Engine)**: Replaces cloud LLMs with strictly loopback **Ollama** (`127.0.0.1:11434`) inference for conversational help, deterministic Wayland/Hyprland/PipeWire/macOS/Windows OS automation, and an autonomous **Antigravity ↔ CIPHER** build-run-verify-feedback loop.
 
 ### Privacy & Security Architecture
 
 | Layer | Protection |
 |---|---|
-| **Network** | Zero external CDNs/fonts, zero analytics. CIPHER rejects non-loopback Ollama hosts (`CIPHER_OLLAMA_URL`); Strain rejects non-loopback CIPHER hosts (`STRAIN_CIPHER_URL`). Optional self-hosted Render relay uses outbound WebSocket tunneling with browser-to-PC **HKDF-SHA256 + AES-256-GCM** E2EE (`/api/v1/e2e/rpc` + E2EE `tmux` WebSockets), blocking plaintext private API/WS traffic over relay when `require_e2e_for_relay` is enabled. |
+| **Network** | The direct USB, local Wi-Fi, and WireGuard paths do not require a relay. CIPHER rejects non-loopback Ollama hosts (`CIPHER_OLLAMA_URL`); Strain rejects non-loopback CIPHER hosts (`STRAIN_CIPHER_URL`). The optional Render relay is hosted on third-party infrastructure chosen by the operator. Relay mode uses browser-to-PC **HKDF-SHA256 + AES-256-GCM** for supported RPC and `tmux` WebSocket flows; the relay can still observe connection metadata and affect availability. E2EE does not protect a compromised endpoint. |
 | **Privacy Shield & Audit** | Per-feature kill switches (`camera_enabled`, `remote_unlock_enabled`, `files_read_enabled`, `files_write_enabled`, `clipboard_enabled`, `require_e2e_for_relay`) plus live verification (`strain privacy check`) and a `0600` local access audit log (`/api/v1/privacy/audit`) that records allowed/blocked sensitive calls without logging pairing tokens or file contents. |
 | **Authentication** | Cryptographic pairing tokens stored with `0600` permissions; HMAC-signed `HttpOnly`, `SameSite=Strict` cookies (`__Host-strain_session` under HTTPS); per-IP brute-force rate limiting; Fetch Metadata (`Sec-Fetch-Site`) blocking cross-site requests. |
 | **Filesystem Guardrails** | `/api/v1/laptop/*` stays strictly scoped to your home directory (`resolve_home_path`), blocks symlink escapes, flags and refuses access to `.env`, `~/.ssh/`, `~/.gnupg/`, `~/.local/state/strain/`, `~/.aws/`, `~/.kube/`, `.git/` writes, and private key extensions (`.pem`, `.key`, `.p12`, `.pfx`, `.kdbx`). |
