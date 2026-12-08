@@ -12,9 +12,9 @@
 | **Zero-Trust End-to-End Encryption** | When connected over the Render Relay (`https://<app>.onrender.com/d/<device_id>/#pair=<TOKEN>`), payloads, pairing tokens, commands, files, camera snapshots, and interactive `tmux` WebSockets are encrypted in the browser using WebCrypto **HKDF-SHA256 + AES-256-GCM** (`/api/v1/e2e/rpc` + E2EE WebSocket frames). The relay forwards opaque ciphertexts only. |
 | **Continuity, Camera & Privacy Shield** | Phone ↔ PC file upload & binary/image download, Screenshots Gallery, bidirectional clipboard sync, brightness/media controls, on-demand Privacy-Guarded Camera Peek (`strain/camera.py`), live Privacy Self-Check (`strain privacy check`), sanitized `0600` access audit log, and built-in User Feedback (`strain feedback`) |
 | **Installable Mobile PWA** | Offline-capable Web App (`/`, `/manifest.webmanifest`, `/sw.js`), strict `Content-Security-Policy` (`style-src 'self'`, `script-src 'self'`), Fetch Metadata protection, HMAC pairing cookies |
-| **Full Safe Host Access (`/api/v1/laptop/*`)** | Scoped home directory explorer (`strain laptop ls`), inline preview & atomic text editor, folder creation, `psutil` process manager with PID/ownership guards, user systemd unit viewer, shell launcher (`terminal`, `browser`, `files`, `antigravity`), and `xdg-open` URL launcher without `shell=True` |
+| **Full Safe Host Access (`/api/v1/laptop/*`)** | Scoped home directory explorer (`strain laptop ls`), inline preview & atomic text editor, folder creation, live **CPU, RAM, GPU/VRAM & Storage** telemetry (`nvidia-smi` + Linux DRM sysfs), inline **Top Consumers Inspector** (`/api/v1/laptop/telemetry`), `psutil` process manager with PID/ownership guards, user systemd unit viewer, shell launcher (`terminal`, `browser`, `files`, `antigravity`), and `xdg-open` URL launcher without `shell=True` |
 | **Guarded Agent & Git Control** | Dedicated Git repository validation (never exposes `~` or `/`), persistent `tmux` WebSocket streaming (`strain-ws-v1`), headless `agy -p --sandbox`, `git diff` review & selective revert, `systemd-inhibit`, and Wake-on-LAN (`strain wol`) |
-| **Integrated CIPHER Jarvis Bridge (`/api/v1/cipher/*`)** | Optional loopback-only bridge (`127.0.0.1:5000`) to **CIPHER v3.0**: run OS Jarvis commands, switch on-device Ollama models, trigger Traps, and launch/monitor autonomous **Antigravity ↔ CIPHER Verify Loops** from mobile |
+| **Integrated CIPHER Jarvis Bridge (`/api/v1/cipher/*`)** | Optional loopback-only bridge (`127.0.0.1:5000`) to **CIPHER**: run OS Jarvis commands, switch **AI Providers & Privacy Mode** (`auto`, `ollama`, `openai`, `anthropic`, `claude_cli`; `hybrid` vs `local_only`), inspect/clear the **Fernet-Encrypted Vault**, stream responses via **SSE** (`/api/v1/cipher/stream`), switch local Ollama models, trigger Traps, and run **Antigravity ↔ CIPHER Verify Loops** from mobile |
 | **Standalone Guarantee** | Runs cleanly with zero dependency on CIPHER if you only want mobile workstation control |
 
 ---
@@ -87,6 +87,14 @@ When your workstation sits behind carrier CGNAT or a strict firewall and you nee
    .venv/bin/strain privacy check       # confirms 0600 key modes, secret-path locks & E2EE-over-relay enforcement
    .venv/bin/strain privacy set --no-camera   # instant kill-switch for any sensitive capability
    ```
+
+---
+
+## Live Telemetry Inspector & CIPHER AI Options
+
+- **6 Interactive Home Vitals (`Home` Tab):** View live **CPU Load**, **Memory**, **GPU** (utilization, VRAM MiB, temperature via `nvidia-smi` or Linux DRM sysfs), **Storage** (disk usage + mounted partitions), **Battery**, and **Audio**. Tapping any card opens the inline **Telemetry Inspector** right on the Home screen showing top CPU/RAM processes (with one-tap **End**), largest `$HOME` folders (with one-tap **Open Folder**), and **Ask Jarvis** shortcuts.
+- **Multi-Provider AI Switcher & Privacy Guard (`Jarvis & AI` Tab):** Configure CIPHER's active provider (`auto`, `ollama`, `openai`, `anthropic`, `claude_cli`), toggle **Privacy Mode** (`hybrid` with secret redaction vs `local_only`), and control **Prompt Cache** via `/api/v1/cipher/providers`.
+- **Encrypted Vault & SSE Token Streaming:** Inspect redacted interaction counts or clear logs via `/api/v1/cipher/vault`, and stream assistant replies token-by-token over `/api/v1/cipher/stream` (automatically falling back cleanly to `/api/v1/cipher/chat` on E2EE relay sessions or older CIPHER builds).
 
 ---
 
