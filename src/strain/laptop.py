@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,13 @@ MAX_CLIPBOARD_BYTES = 16_384
 _SAFE_APP_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 _SAFE_HYPR_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{4,24}$")
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_TELEMETRY_LOCK = threading.Lock()
+_CPU_CACHE: dict[str, float] = {"ts": 0.0, "val": 0.0}
+_GPU_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+try:
+    psutil.cpu_percent(interval=None)
+except Exception:
+    pass
 
 _APP_ALIASES: dict[str, list[str]] = {
     "terminal": ["kitty", "alacritty", "wezterm", "foot", "gnome-terminal", "konsole", "xterm"],
@@ -1383,3 +1391,298 @@ def launch_app_or_url(
         start_new_session=True,
     )
     return {"launched": True, "dry_run": False, "kind": kind, "target": raw, "pid": proc.pid, "command": cmd}
+
+
+def read_cpu_percent() -> float:
+    """Read live CPU load percentage with a short TTL cache to keep frequent refreshes smooth."""
+    now = time.monotonic()
+    with _TELEMETRY_LOCK:
+        if _CPU_CACHE["ts"] > 0.0 and (now - _CPU_CACHE["ts"]) < 1.5:
+            return float(_CPU_CACHE["val"])
+    try:
+        val = round(float(psutil.cpu_percent(interval=None)), 1)
+    except Exception:
+        val = 0.0
+    with _TELEMETRY_LOCK:
+        _CPU_CACHE["ts"] = now
+        _CPU_CACHE["val"] = val
+    return val
+
+
+def get_gpu_stats(force_refresh: bool = False) -> dict[str, Any]:
+    """Read live GPU utilization, VRAM, and temperature via `nvidia-smi` or Linux DRM sysfs."""
+    now = time.monotonic()
+    with _TELEMETRY_LOCK:
+        if not force_refresh and _GPU_CACHE["data"] is not None and (now - float(_GPU_CACHE["ts"])) < 2.0:
+            return dict(_GPU_CACHE["data"])
+
+    result: dict[str, Any] = {
+        "available": False,
+        "name": None,
+        "utilization_percent": None,
+        "memory_used_mb": None,
+        "memory_total_mb": None,
+        "temperature_c": None,
+    }
+
+    nvidia_bin = shutil.which("nvidia-smi")
+    if nvidia_bin:
+        try:
+            out = subprocess.check_output(
+                [
+                    nvidia_bin,
+                    "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=1.5,
+            ).strip()
+            if out:
+                parts = [p.strip() for p in out.splitlines()[0].split(",")]
+                if len(parts) >= 4:
+                    def _num(val: str) -> float | None:
+                        try:
+                            return round(float(val), 1)
+                        except (TypeError, ValueError):
+                            return None
+
+                    util = _num(parts[1])
+                    mem_used = _num(parts[2])
+                    mem_total = _num(parts[3])
+                    result["available"] = True
+                    result["name"] = parts[0] or "NVIDIA GPU"
+                    result["utilization_percent"] = int(round(util)) if util is not None else None
+                    result["memory_used_mb"] = int(round(mem_used)) if mem_used is not None else None
+                    result["memory_total_mb"] = int(round(mem_total)) if mem_total is not None else None
+                    result["temperature_c"] = _num(parts[4]) if len(parts) >= 5 else None
+        except Exception:
+            pass
+
+    if not result["available"]:
+        try:
+            for dev_dir in sorted(Path("/sys/class/drm").glob("card*/device")):
+                busy_path = dev_dir / "gpu_busy_percent"
+                if busy_path.is_file():
+                    raw = busy_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if raw.isdigit():
+                        result["available"] = True
+                        result["name"] = result["name"] or "Linux DRM GPU"
+                        result["utilization_percent"] = int(raw)
+                        vram_used_p = dev_dir / "mem_info_vram_used"
+                        vram_total_p = dev_dir / "mem_info_vram_total"
+                        if vram_used_p.is_file() and vram_total_p.is_file():
+                            try:
+                                result["memory_used_mb"] = int(int(vram_used_p.read_text().strip()) / (1024 * 1024))
+                                result["memory_total_mb"] = int(int(vram_total_p.read_text().strip()) / (1024 * 1024))
+                            except (OSError, ValueError):
+                                pass
+                        for temp_p in sorted(dev_dir.glob("hwmon/hwmon*/temp1_input")):
+                            try:
+                                result["temperature_c"] = round(int(temp_p.read_text().strip()) / 1000.0, 1)
+                                break
+                            except (OSError, ValueError):
+                                pass
+                        break
+        except Exception:
+            pass
+
+    with _TELEMETRY_LOCK:
+        _GPU_CACHE["ts"] = now
+        _GPU_CACHE["data"] = dict(result)
+    return result
+
+
+def _scan_top_home_folders(
+    home_dir: Path | None = None,
+    *,
+    max_items: int = 6,
+    budget_sec: float = 0.45,
+) -> list[dict[str, Any]]:
+    """Quick bounded scan of top-level home entries to surface largest storage consumers."""
+    items: list[tuple[str, str, int, bool]] = []
+    root = _home_root(home_dir)
+    if not root.exists():
+        return []
+    deadline = time.monotonic() + budget_sec
+    try:
+        with os.scandir(root) as it:
+            for entry in it:
+                if time.monotonic() > deadline:
+                    break
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        sz = entry.stat().st_size
+                        if sz > 0:
+                            items.append((name, entry.path, sz, False))
+                    elif entry.is_dir(follow_symlinks=False):
+                        total = 0
+                        seen = 0
+                        for cur_root, _, files in os.walk(entry.path):
+                            for fname in files:
+                                try:
+                                    total += os.path.getsize(os.path.join(cur_root, fname))
+                                except OSError:
+                                    pass
+                                seen += 1
+                                if seen >= 2500 or time.monotonic() > deadline:
+                                    break
+                            if seen >= 2500 or time.monotonic() > deadline:
+                                break
+                        if total > 0:
+                            items.append((name, entry.path, total, True))
+                except OSError:
+                    continue
+    except OSError:
+        return []
+
+    items.sort(key=lambda x: x[2], reverse=True)
+    return [
+        {
+            "name": name,
+            "path": path,
+            "size_gb": round(size_b / (1024**3), 2),
+            "size_mb": round(size_b / (1024**2), 1),
+            "is_dir": is_dir,
+        }
+        for name, path, size_b, is_dir in items[:max_items]
+    ]
+
+
+def _top_processes_sorted(sort_by: str = "cpu", limit: int = 8) -> list[dict[str, Any]]:
+    if sort_by == "cpu":
+        current_user = os.environ.get("USER") or ""
+        procs: list[psutil.Process] = []
+        for p in psutil.process_iter():
+            try:
+                p.cpu_percent(interval=None)
+                procs.append(p)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        time.sleep(0.12)
+        rows: list[dict[str, Any]] = []
+        for p in procs:
+            try:
+                with p.oneshot():
+                    pid = p.pid
+                    name = p.name()
+                    user = p.username()
+                    cpu_val = round(float(p.cpu_percent(interval=None)), 1)
+                    mem_val = round(float(p.memory_percent()), 1)
+                    status = p.status()
+                    cmdline = p.cmdline()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            rows.append(
+                {
+                    "pid": pid,
+                    "name": name,
+                    "username": user,
+                    "cpu_percent": cpu_val,
+                    "memory_percent": mem_val,
+                    "status": status,
+                    "command": " ".join(cmdline[:4]) or name,
+                    "can_terminate": (
+                        pid > 1
+                        and pid != os.getpid()
+                        and pid != os.getppid()
+                        and (not current_user or user == current_user)
+                    ),
+                }
+            )
+        rows.sort(key=lambda r: (r["cpu_percent"], r["memory_percent"]), reverse=True)
+        return rows[: max(1, min(limit, 25))]
+
+    rows = list_processes(limit=80)
+    rows.sort(key=lambda r: (r["memory_percent"], r["cpu_percent"]), reverse=True)
+    return rows[: max(1, min(limit, 25))]
+
+
+def inspect_telemetry(focus: str = "cpu", *, home_dir: Path | None = None) -> dict[str, Any]:
+    """Return focused live resource telemetry & top consumers without triggering background loops."""
+    kind = (focus or "cpu").strip().lower()
+    if kind not in {"cpu", "ram", "gpu", "storage", "battery", "audio"}:
+        kind = "cpu"
+
+    root = _home_root(home_dir)
+    cpu_pct = read_cpu_percent()
+    cpu_cores = psutil.cpu_count(logical=True) or 0
+    mem = psutil.virtual_memory()
+    disk = psutil.disk_usage(str(root))
+    bat = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
+    gpu = get_gpu_stats()
+    vol = quick_control("volume_status", home_dir=root)
+
+    base_summary = {
+        "cpu_percent": cpu_pct,
+        "cpu_cores": cpu_cores,
+        "memory_percent": mem.percent,
+        "memory_used_gb": round(mem.used / (1024**3), 1),
+        "memory_total_gb": round(mem.total / (1024**3), 1),
+        "disk_percent": round(disk.percent, 1),
+        "disk_used_gb": round(disk.used / (1024**3), 1),
+        "disk_total_gb": round(disk.total / (1024**3), 1),
+        "gpu": gpu,
+        "battery_percent": round(bat.percent) if bat else None,
+        "battery_plugged": bool(bat.power_plugged) if bat else None,
+        "volume_percent": vol.get("volume"),
+        "muted": vol.get("muted"),
+    }
+
+    payload: dict[str, Any] = {"focus": kind, "summary": base_summary, "items": [], "mounts": []}
+
+    if kind == "cpu":
+        payload["title"] = f"CPU · {cpu_pct}% ({cpu_cores} cores)"
+        payload["items"] = _top_processes_sorted("cpu", limit=8)
+    elif kind == "ram":
+        payload["title"] = f"Memory · {base_summary['memory_used_gb']}/{base_summary['memory_total_gb']} GB ({mem.percent}%)"
+        payload["items"] = _top_processes_sorted("ram", limit=8)
+    elif kind == "gpu":
+        if gpu.get("available"):
+            util = gpu.get("utilization_percent")
+            vram_u = gpu.get("memory_used_mb")
+            vram_t = gpu.get("memory_total_mb")
+            vram_txt = f" · VRAM {vram_u}/{vram_t} MiB" if vram_u is not None and vram_t else ""
+            temp_txt = f" · {gpu['temperature_c']}°C" if gpu.get("temperature_c") is not None else ""
+            payload["title"] = f"{gpu.get('name') or 'GPU'} · {util if util is not None else '—'}%{vram_txt}{temp_txt}"
+        else:
+            payload["title"] = gpu.get("name") or "No hardware GPU telemetry detected"
+    elif kind == "storage":
+        payload["title"] = f"Storage · {base_summary['disk_used_gb']}/{base_summary['disk_total_gb']} GB ({round(disk.percent, 1)}%)"
+        payload["items"] = _scan_top_home_folders(home_dir=root, max_items=6)
+        mounts: list[dict[str, Any]] = []
+        try:
+            for pt in psutil.disk_partitions(all=False):
+                if pt.fstype in {"squashfs", "tmpfs", "devtmpfs", "overlay"}:
+                    continue
+                try:
+                    du = psutil.disk_usage(pt.mountpoint)
+                    mounts.append(
+                        {
+                            "mount": pt.mountpoint,
+                            "fstype": pt.fstype,
+                            "used_gb": round(du.used / (1024**3), 1),
+                            "total_gb": round(du.total / (1024**3), 1),
+                            "percent": round(du.percent, 1),
+                        }
+                    )
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        payload["mounts"] = mounts[:6]
+    elif kind == "battery":
+        if bat:
+            state = "Plugged in" if bat.power_plugged else "On battery"
+            payload["title"] = f"Battery · {round(bat.percent)}% ({state})"
+        else:
+            payload["title"] = "Power · AC Power (no battery sensor)"
+    elif kind == "audio":
+        v = vol.get("volume")
+        m = vol.get("muted")
+        payload["title"] = "Audio · Muted" if m else (f"Audio · {v}%" if v is not None else "Audio · Unavailable")
+
+    return payload

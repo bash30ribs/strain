@@ -270,6 +270,24 @@ pre,
   background: var(--surface);
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
+  text-align: left;
+  color: inherit;
+  font: inherit;
+}
+
+.vital-btn {
+  appearance: none;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.vital-btn:hover {
+  border-color: var(--accent);
+}
+
+.vital-btn[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: var(--surface-alt);
 }
 
 .vital-label {
@@ -283,6 +301,14 @@ pre,
 .vital-value {
   font-size: 1.15rem;
   font-weight: 700;
+}
+
+.vital-sub {
+  font-size: 0.76rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 progress.meter {

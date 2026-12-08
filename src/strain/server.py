@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, RedirectResponse, Response
+from starlette.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -56,6 +56,8 @@ from strain.laptop import (
     create_directory,
     focus_window,
     get_clipboard_text,
+    get_gpu_stats,
+    inspect_telemetry,
     launch_app_or_url,
     list_directory,
     list_processes,
@@ -64,6 +66,7 @@ from strain.laptop import (
     list_user_services,
     open_terminal_in_dir,
     quick_control,
+    read_cpu_percent,
     read_file_preview,
     resolve_download_file,
     run_privacy_self_check,
@@ -294,6 +297,13 @@ class E2EEnvelopePayload(BaseModel):
 class CipherChatPayload(BaseModel):
     message: str = Field(min_length=1)
     model: str | None = None
+    provider: str | None = None
+
+
+class CipherProviderConfigPayload(BaseModel):
+    preferred_provider: str | None = None
+    privacy_mode: str | None = None
+    cache_enabled: bool | None = None
 
 
 class CipherModelConfigPayload(BaseModel):
@@ -511,7 +521,11 @@ def create_app(
                     "privacy-shield",
                     "feedback",
                     "laptop-processes",
+                    "gpu-telemetry",
                     "cipher-jarvis",
+                    "cipher-providers",
+                    "cipher-vault",
+                    "cipher-stream",
                     "cipher-verify-loop",
                 ],
                 "privacy": {
@@ -685,17 +699,23 @@ def create_app(
         bat = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
         vol_info = await asyncio.to_thread(quick_control, "volume_status", home_dir=home_dir)
         uptime_secs = max(0, int(time.time() - psutil.boot_time()))
-        cpu = psutil.cpu_percent(interval=None)
+        cpu = read_cpu_percent()
+        cpu_cores = psutil.cpu_count(logical=True) or 0
+        gpu = await asyncio.to_thread(get_gpu_stats)
         return _ok_json(
             {
                 "server_version": __version__,
                 "host": report.model_dump(),
                 "metrics": {
                     "cpu_percent": cpu,
+                    "cpu_cores": cpu_cores,
                     "memory_percent": mem.percent,
                     "memory_used_gb": round(mem.used / (1024**3), 1),
                     "memory_total_gb": round(mem.total / (1024**3), 1),
                     "disk_percent": round(disk.percent, 1),
+                    "disk_used_gb": round(disk.used / (1024**3), 1),
+                    "disk_total_gb": round(disk.total / (1024**3), 1),
+                    "gpu": gpu,
                     "battery_percent": round(bat.percent) if bat else None,
                     "battery_plugged": bool(bat.power_plugged) if bat else None,
                     "volume_percent": vol_info.get("volume"),
@@ -1631,6 +1651,11 @@ def create_app(
         procs = await asyncio.to_thread(list_processes, limit=limit, search=search)
         return _ok_json({"processes": procs})
 
+    async def api_laptop_telemetry(request: Request) -> JSONResponse:
+        focus = request.query_params.get("focus") or "cpu"
+        data = await asyncio.to_thread(inspect_telemetry, focus, home_dir=home_dir)
+        return _ok_json(data)
+
     async def api_laptop_process_kill(request: Request) -> JSONResponse:
         try:
             payload = PidPayload.model_validate(await request.json())
@@ -1937,7 +1962,61 @@ def create_app(
         except Exception as exc:
             return _bad_request(f"Invalid chat payload: {exc}")
         try:
-            code, data = await bridge.chat(payload.message, model=payload.model)
+            code, data = await bridge.chat(payload.message, model=payload.model, provider=payload.provider)
+            return _cipher_proxy_resp(code, data)
+        except CipherUnavailableError as exc:
+            return _bad_request(str(exc), status_code=503)
+
+    async def api_cipher_stream(request: Request) -> Response:
+        try:
+            payload = CipherChatPayload.model_validate(await request.json())
+        except Exception as exc:
+            return _bad_request(f"Invalid stream chat payload: {exc}")
+
+        st = await bridge.status()
+        if not st.get("online"):
+            return _bad_request(st.get("error") or f"Local CIPHER is offline at {bridge.base_url}", status_code=503)
+
+        async def _event_gen():
+            try:
+                async for chunk in bridge.stream_chat(payload.message, model=payload.model, provider=payload.provider):
+                    yield chunk
+            except CipherUnavailableError as exc:
+                yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    async def api_cipher_providers(request: Request) -> JSONResponse:
+        try:
+            if request.method == "POST":
+                payload = CipherProviderConfigPayload.model_validate(await request.json())
+                code, data = await bridge.set_provider_config(
+                    preferred_provider=payload.preferred_provider,
+                    privacy_mode=payload.privacy_mode,
+                    cache_enabled=payload.cache_enabled,
+                )
+                return _cipher_proxy_resp(code, data)
+            code, data = await bridge.providers()
+            return _cipher_proxy_resp(code, data)
+        except CipherUnavailableError as exc:
+            return _bad_request(str(exc), status_code=503)
+        except Exception as exc:
+            return _bad_request(f"Invalid provider payload: {exc}")
+
+    async def api_cipher_vault(request: Request) -> JSONResponse:
+        try:
+            if request.method == "DELETE":
+                code, data = await bridge.vault_clear()
+                return _cipher_proxy_resp(code, data)
+            try:
+                limit = int(request.query_params.get("limit") or "20")
+            except ValueError:
+                limit = 20
+            code, data = await bridge.vault_status(limit=limit)
             return _cipher_proxy_resp(code, data)
         except CipherUnavailableError as exc:
             return _bad_request(str(exc), status_code=503)
@@ -2175,6 +2254,7 @@ def create_app(
         Route("/api/v1/feedback/{feedback_id}", api_feedback_delete, methods=["DELETE"]),
         Route("/api/v1/laptop/terminal", api_laptop_terminal, methods=["POST"]),
         Route("/api/v1/laptop/processes", api_laptop_processes),
+        Route("/api/v1/laptop/telemetry", api_laptop_telemetry),
         Route("/api/v1/laptop/processes/kill", api_laptop_process_kill, methods=["POST"]),
         Route("/api/v1/laptop/services", api_laptop_services),
         Route("/api/v1/laptop/launch", api_laptop_launch, methods=["POST"]),
@@ -2186,6 +2266,9 @@ def create_app(
         Route("/api/v1/cipher/start", api_cipher_start, methods=["POST"]),
         Route("/api/v1/cipher/stop", api_cipher_stop, methods=["POST"]),
         Route("/api/v1/cipher/chat", api_cipher_chat, methods=["POST"]),
+        Route("/api/v1/cipher/stream", api_cipher_stream, methods=["POST"]),
+        Route("/api/v1/cipher/providers", api_cipher_providers, methods=["GET", "POST"]),
+        Route("/api/v1/cipher/vault", api_cipher_vault, methods=["GET", "DELETE"]),
         Route("/api/v1/cipher/reset", api_cipher_reset, methods=["POST"]),
         Route("/api/v1/cipher/models", api_cipher_models),
         Route("/api/v1/cipher/models/config", api_cipher_models_config, methods=["POST"]),

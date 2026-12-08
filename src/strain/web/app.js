@@ -33,6 +33,7 @@ const state = {
   lastCameraBlob: null,
   mediaDownloadPath: null,
   mediaDownloadName: null,
+  telemetryFocus: null,
 };
 
 function withBase(url) {
@@ -668,19 +669,46 @@ function renderOverview(data) {
 
   const cpuVal = Math.round(m.cpu_percent || 0);
   const ramVal = Math.round(m.memory_percent || 0);
+  const diskVal = Math.round(m.disk_percent || 0);
+  const gpu = m.gpu || {};
   document.getElementById('vital-cpu').textContent = `${cpuVal}%`;
+  document.getElementById('vital-cpu-sub').textContent = m.cpu_cores ? `${m.cpu_cores} cores · tap to inspect` : 'Tap for top CPU apps';
   document.getElementById('meter-cpu').value = Math.min(100, Math.max(0, cpuVal));
+
   document.getElementById('vital-ram').textContent = `${m.memory_used_gb ?? '?'}/${m.memory_total_gb ?? '?'} GB`;
+  document.getElementById('vital-ram-sub').textContent = `${ramVal}% used · tap to inspect`;
   document.getElementById('meter-ram').value = Math.min(100, Math.max(0, ramVal));
+
+  if (gpu.available) {
+    const gpuUtil = gpu.utilization_percent !== null && gpu.utilization_percent !== undefined ? Math.round(gpu.utilization_percent) : 0;
+    document.getElementById('vital-gpu').textContent = gpu.utilization_percent !== null && gpu.utilization_percent !== undefined ? `${gpuUtil}%` : 'Active';
+    const vramText = gpu.memory_used_mb !== null && gpu.memory_total_mb ? `${gpu.memory_used_mb}/${gpu.memory_total_mb} MiB` : (gpu.name || 'GPU ready');
+    document.getElementById('vital-gpu-sub').textContent = vramText;
+    document.getElementById('meter-gpu').value = Math.min(100, Math.max(0, gpuUtil));
+  } else {
+    document.getElementById('vital-gpu').textContent = gpu.name ? 'Ready' : 'N/A';
+    document.getElementById('vital-gpu-sub').textContent = gpu.name || 'Tap for GPU details';
+    document.getElementById('meter-gpu').value = 0;
+  }
+
+  document.getElementById('vital-disk').textContent = `${diskVal}%`;
+  document.getElementById('vital-disk-sub').textContent =
+    m.disk_used_gb !== undefined && m.disk_total_gb !== undefined
+      ? `${m.disk_used_gb}/${m.disk_total_gb} GB · tap for folders`
+      : 'Tap for top folders';
+  document.getElementById('meter-disk').value = Math.min(100, Math.max(0, diskVal));
 
   if (m.battery_percent !== null && m.battery_percent !== undefined) {
     document.getElementById('vital-bat').textContent = `${m.battery_percent}%${m.battery_plugged ? ' AC' : ''}`;
+    document.getElementById('vital-bat-sub').textContent = m.battery_plugged ? 'Charging / AC plugged' : 'Discharging on battery';
     document.getElementById('meter-bat').value = Math.min(100, Math.max(0, m.battery_percent));
   } else {
     document.getElementById('vital-bat').textContent = 'AC Power';
+    document.getElementById('vital-bat-sub').textContent = 'Desktop / no battery sensor';
     document.getElementById('meter-bat').value = 100;
   }
   setAudioVitals(m.volume_percent, m.muted);
+  document.getElementById('vital-vol-sub').textContent = m.muted ? 'Muted · tap to check' : 'PipeWire / Pulse audio';
 
   const inhibitBtn = document.getElementById('inhibit-btn');
   inhibitBtn.setAttribute('aria-checked', data.inhibit.active ? 'true' : 'false');
@@ -915,6 +943,10 @@ function clearSensitiveDomState() {
   document.getElementById('cipher-chat-log').textContent = 'Sign in to talk to local CIPHER.';
   document.getElementById('cipher-traps-list').replaceChildren();
   document.getElementById('cipher-loops-list').replaceChildren();
+  document.getElementById('cipher-vault-list').replaceChildren();
+  document.getElementById('cipher-vault-summary').textContent = 'Sign in to inspect vault.';
+  document.getElementById('cipher-provider-note').textContent = 'Sign in to configure AI providers.';
+  closeVitalsInspector();
 }
 
 function closeTmuxSocket() {
@@ -1801,12 +1833,20 @@ async function askJarvisQuick(promptText) {
   const box = document.getElementById('home-jarvis-reply');
   box.textContent = 'Running...';
   try {
+    const provSel = document.getElementById('cipher-provider-select')?.value || null;
     const res = await api('/api/v1/cipher/chat', {
       method: 'POST',
       timeoutMs: 120000,
-      body: JSON.stringify({ message: promptText }),
+      body: JSON.stringify({
+        message: promptText,
+        provider: provSel || null,
+      }),
     });
-    box.textContent = res.reply || JSON.stringify(res);
+    const tags = [res.provider, res.model, res.latency_ms ? `${res.latency_ms}ms` : '', res.cached ? 'cached' : '']
+      .filter(Boolean)
+      .join(' · ');
+    const text = res.reply || JSON.stringify(res);
+    box.textContent = tags ? `${text}\n[${tags}]` : text;
     if (['close_app', 'close_window', 'open_app', 'trap_run', 'trap_close'].includes(res.action)) {
       await loadHomeApps();
     }
@@ -1814,6 +1854,198 @@ async function askJarvisQuick(promptText) {
     box.textContent = err.message;
   }
 }
+
+function closeVitalsInspector() {
+  state.telemetryFocus = null;
+  const panel = document.getElementById('home-vitals-inspector');
+  if (panel) panel.hidden = true;
+  for (const btn of document.querySelectorAll('.vital-btn')) {
+    btn.setAttribute('aria-expanded', 'false');
+  }
+}
+
+async function inspectVitalTelemetry(focus, toggleIfSame = false) {
+  if (!state.authenticated) {
+    openAuthDialog();
+    return;
+  }
+  if (toggleIfSame && state.telemetryFocus === focus) {
+    closeVitalsInspector();
+    return;
+  }
+  state.telemetryFocus = focus;
+  for (const btn of document.querySelectorAll('.vital-btn')) {
+    btn.setAttribute('aria-expanded', btn.dataset.focus === focus ? 'true' : 'false');
+  }
+  const panel = document.getElementById('home-vitals-inspector');
+  const titleEl = document.getElementById('vitals-inspector-title');
+  const subEl = document.getElementById('vitals-inspector-sub');
+  const listEl = document.getElementById('vitals-inspector-list');
+  panel.hidden = false;
+  titleEl.textContent = `Inspecting ${focus.toUpperCase()}...`;
+  subEl.textContent = 'Fetching live laptop metrics...';
+  listEl.replaceChildren();
+
+  try {
+    const res = await api(`/api/v1/laptop/telemetry?focus=${encodeURIComponent(focus)}`);
+    titleEl.textContent = res.title || `${focus.toUpperCase()} Telemetry`;
+    const s = res.summary || {};
+
+    if (focus === 'cpu' || focus === 'ram') {
+      subEl.textContent = focus === 'cpu'
+        ? `CPU ${s.cpu_percent ?? 0}% across ${s.cpu_cores ?? '?'} cores`
+        : `Memory ${s.memory_used_gb ?? '?'}/${s.memory_total_gb ?? '?'} GB (${s.memory_percent ?? 0}%)`;
+      const items = res.items || [];
+      if (!items.length) {
+        listEl.appendChild(el('li', { class: 'muted', text: 'No active processes matched.' }));
+        return;
+      }
+      for (const p of items) {
+        const acts = [];
+        if (p.can_terminate) {
+          acts.push(
+            el('button', {
+              type: 'button',
+              class: 'btn danger',
+              text: 'End',
+              onclick: async () => {
+                try {
+                  await api('/api/v1/laptop/processes/kill', {
+                    method: 'POST',
+                    body: JSON.stringify({ pid: p.pid }),
+                  });
+                  showToast(`Ended ${p.name} (PID ${p.pid}).`);
+                  await inspectVitalTelemetry(focus, false);
+                } catch (err) {
+                  showToast(err.message);
+                }
+              },
+            })
+          );
+        }
+        listEl.appendChild(
+          el('li', { class: 'artifact-item' }, [
+            el('div', { class: 'item-meta' }, [
+              el('strong', { text: `${p.name} (PID ${p.pid})` }),
+              el('div', { class: 'muted', text: `CPU ${p.cpu_percent}% · RAM ${p.memory_percent}% · ${p.command}` }),
+            ]),
+            el('div', { class: 'action-row' }, acts),
+          ])
+        );
+      }
+      return;
+    }
+
+    if (focus === 'storage') {
+      subEl.textContent = `Root/Home ${s.disk_used_gb ?? '?'}/${s.disk_total_gb ?? '?'} GB (${s.disk_percent ?? 0}% used)`;
+      const folders = res.items || [];
+      const mounts = res.mounts || [];
+      for (const f of folders) {
+        listEl.appendChild(
+          el('li', { class: 'artifact-item' }, [
+            el('div', { class: 'item-meta' }, [
+              el('strong', { text: f.name }),
+              el('div', { class: 'muted', text: f.size_gb >= 0.1 ? `${f.size_gb} GB` : `${f.size_mb} MB` }),
+            ]),
+            el('div', { class: 'action-row' }, f.is_dir ? [
+              el('button', {
+                type: 'button',
+                class: 'btn secondary',
+                text: 'Open Folder',
+                onclick: async () => {
+                  selectTab(document.getElementById('tab-files'));
+                  await setFilesMode('browse');
+                  await loadLaptopDirectory(f.path);
+                },
+              }),
+            ] : []),
+          ])
+        );
+      }
+      for (const mt of mounts) {
+        listEl.appendChild(
+          el('li', { class: 'artifact-item' }, [
+            el('div', { class: 'item-meta' }, [
+              el('strong', { text: `Mount ${mt.mount}` }),
+              el('div', { class: 'muted', text: `${mt.used_gb}/${mt.total_gb} GB (${mt.percent}%) · ${mt.fstype}` }),
+            ]),
+          ])
+        );
+      }
+      if (!folders.length && !mounts.length) {
+        listEl.appendChild(el('li', { class: 'muted', text: 'No storage details reported.' }));
+      }
+      return;
+    }
+
+    if (focus === 'gpu') {
+      const g = s.gpu || {};
+      subEl.textContent = g.available ? `${g.name || 'GPU'} live hardware metrics` : 'No nvidia-smi or DRM GPU busy counter exposed';
+      listEl.appendChild(
+        el('li', { class: 'artifact-item' }, [
+          el('div', { class: 'item-meta' }, [
+            el('strong', { text: g.name || 'Integrated / Unavailable' }),
+            el('div', {
+              class: 'muted',
+              text: g.available
+                ? `Load: ${g.utilization_percent ?? '—'}% · VRAM: ${g.memory_used_mb ?? '—'}/${g.memory_total_mb ?? '—'} MiB · Temp: ${g.temperature_c ?? '—'}°C`
+                : 'CPU & Memory metrics remain active.',
+            }),
+          ]),
+        ])
+      );
+      return;
+    }
+
+    if (focus === 'battery') {
+      subEl.textContent = s.battery_percent != null
+        ? `Battery at ${s.battery_percent}% (${s.battery_plugged ? 'Charging' : 'On battery'})`
+        : 'Running on AC power (no battery sensor detected)';
+      listEl.appendChild(
+        el('li', { class: 'artifact-item' }, [
+          el('div', { class: 'item-meta' }, [
+            el('strong', { text: s.battery_percent != null ? `${s.battery_percent}%` : 'AC Power' }),
+            el('div', { class: 'muted', text: s.battery_plugged ? 'Charger connected' : 'Tap Awake switch in top bar to prevent sleep.' }),
+          ]),
+        ])
+      );
+      return;
+    }
+
+    subEl.textContent = s.muted ? 'Workstation output is currently muted' : `Workstation audio volume ${s.volume_percent ?? '—'}%`;
+    listEl.appendChild(
+      el('li', { class: 'artifact-item' }, [
+        el('div', { class: 'item-meta' }, [
+          el('strong', { text: s.muted ? 'Muted' : `${s.volume_percent ?? '—'}% Volume` }),
+          el('div', { class: 'muted', text: 'Use Quick Controls below to mute, unmute, or step volume.' }),
+        ]),
+      ])
+    );
+  } catch (err) {
+    titleEl.textContent = 'Telemetry Inspection Failed';
+    subEl.textContent = err.message;
+  }
+}
+
+for (const btn of document.querySelectorAll('.vital-btn')) {
+  btn.addEventListener('click', () => inspectVitalTelemetry(btn.dataset.focus || 'cpu', true));
+}
+document.getElementById('vitals-inspector-refresh').addEventListener('click', () => {
+  if (state.telemetryFocus) inspectVitalTelemetry(state.telemetryFocus, false);
+});
+document.getElementById('vitals-inspector-close').addEventListener('click', closeVitalsInspector);
+document.getElementById('vitals-inspector-ask').addEventListener('click', () => {
+  const map = {
+    cpu: 'cpu usage',
+    ram: 'what is using my ram',
+    gpu: 'gpu usage',
+    storage: 'disk space',
+    battery: 'battery status',
+    audio: 'what is my volume',
+  };
+  const q = map[state.telemetryFocus || 'cpu'] || 'system stats';
+  askJarvisQuick(q);
+});
 
 document.getElementById('home-jarvis-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -2215,12 +2447,204 @@ function appendCipherChat(role, text, meta = '') {
     log.replaceChildren();
   }
   const label = role === 'user' ? 'You' : `CIPHER${meta ? ` (${meta})` : ''}`;
+  const labelEl = el('strong', { text: `${label}: ` });
+  const bodyEl = el('span', { text });
   const card = el('div', { class: `chat-msg ${role === 'user' ? 'user' : 'jarvis'}` }, [
-    el('strong', { text: `${label}: ` }),
-    el('span', { text }),
+    labelEl,
+    bodyEl,
   ]);
   log.appendChild(card);
   log.scrollTop = log.scrollHeight;
+  return { card, labelEl, bodyEl };
+}
+
+function updateCipherChatNode(node, text, meta = '') {
+  if (!node) return;
+  node.labelEl.textContent = `CIPHER${meta ? ` (${meta})` : ''}: `;
+  node.bodyEl.textContent = text;
+  const log = document.getElementById('cipher-chat-log');
+  log.scrollTop = log.scrollHeight;
+}
+
+async function streamCipherPrompt(message, model, provider, onMeta, onDelta) {
+  const payload = JSON.stringify({ message, model: model || null, provider: provider || null });
+  if (state.e2eKey) {
+    const res = await api('/api/v1/cipher/chat', {
+      method: 'POST',
+      timeoutMs: 120000,
+      body: payload,
+    });
+    return {
+      reply: res.reply || JSON.stringify(res),
+      provider: res.provider || null,
+      model: res.model || null,
+      action: res.action || null,
+      cached: Boolean(res.cached),
+      latency_ms: res.latency_ms ?? null,
+    };
+  }
+
+  const res = await fetch(withBase('/api/v1/cipher/stream'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    let msg = `Stream failed (${res.status})`;
+    try {
+      const errObj = txt ? JSON.parse(txt) : {};
+      msg = errObj.detail || errObj.error || msg;
+    } catch {}
+    throw new Error(msg);
+  }
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const fallback = await api('/api/v1/cipher/chat', {
+      method: 'POST',
+      timeoutMs: 120000,
+      body: payload,
+    });
+    return {
+      reply: fallback.reply || JSON.stringify(fallback),
+      provider: fallback.provider || null,
+      model: fallback.model || null,
+      action: fallback.action || null,
+      cached: Boolean(fallback.cached),
+      latency_ms: fallback.latency_ms ?? null,
+    };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalMeta = {};
+  let accumulated = '';
+
+  const processBlock = (block) => {
+    const lines = block.split(/\r?\n/);
+    let evName = 'message';
+    const dataLines = [];
+    for (const line of lines) {
+      if (line.startsWith('event:')) evName = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+    }
+    if (!dataLines.length) return;
+    let obj = {};
+    try {
+      obj = JSON.parse(dataLines.join('\n'));
+    } catch {
+      return;
+    }
+    if (evName === 'meta') {
+      finalMeta = { ...finalMeta, ...obj };
+      if (onMeta) onMeta(finalMeta);
+    } else if (evName === 'token') {
+      const delta = obj.delta || obj.token || '';
+      if (delta) {
+        accumulated += delta;
+        if (onDelta) onDelta(accumulated, finalMeta);
+      }
+    } else if (evName === 'error') {
+      throw new Error(obj.error || obj.detail || 'Stream error');
+    } else if (evName === 'done') {
+      finalMeta = { ...finalMeta, ...obj };
+      if (obj.reply && !accumulated) accumulated = obj.reply;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let sep;
+    while ((sep = buffer.indexOf('\n\n')) !== -1) {
+      const rawBlock = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      if (rawBlock.trim()) processBlock(rawBlock);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) processBlock(buffer);
+
+  return {
+    reply: finalMeta.reply || accumulated || 'Done.',
+    provider: finalMeta.provider || null,
+    model: finalMeta.model || null,
+    action: finalMeta.action || null,
+    cached: Boolean(finalMeta.cached),
+    latency_ms: finalMeta.latency_ms ?? null,
+  };
+}
+
+function renderProviderData(pRes) {
+  const provSel = document.getElementById('cipher-provider-select');
+  const privSel = document.getElementById('cipher-privacy-select');
+  const cacheChk = document.getElementById('cipher-cache-chk');
+  const noteEl = document.getElementById('cipher-provider-note');
+  if (!pRes || pRes.supported === false) {
+    noteEl.textContent = 'Running standard local Ollama mode (provider switcher unavailable on this CIPHER build).';
+    return;
+  }
+  const settings = pRes.settings || {};
+  const list = pRes.providers || [];
+  provSel.replaceChildren();
+  provSel.appendChild(el('option', { value: 'auto', text: 'Auto (Fastest Available)' }));
+  for (const p of list) {
+    const stateTag = p.available ? 'ready' : 'unavailable';
+    const label = `${p.label || p.id} · ${stateTag}`;
+    provSel.appendChild(el('option', { value: p.id, text: label }));
+  }
+  if (settings.preferred_provider) provSel.value = settings.preferred_provider;
+  if (settings.privacy_mode) privSel.value = settings.privacy_mode;
+  cacheChk.checked = settings.cache_enabled !== false;
+
+  const readyLabels = list.filter((p) => p.available).map((p) => p.id);
+  noteEl.textContent = `Mode: ${settings.privacy_mode || 'hybrid'} · Ready providers: ${readyLabels.length ? readyLabels.join(', ') : 'none'}`;
+}
+
+async function loadCipherProviders() {
+  try {
+    const res = await api('/api/v1/cipher/providers');
+    renderProviderData(res);
+  } catch (err) {
+    document.getElementById('cipher-provider-note').textContent = err.message;
+  }
+}
+
+async function loadCipherVault() {
+  const sumEl = document.getElementById('cipher-vault-summary');
+  const listEl = document.getElementById('cipher-vault-list');
+  try {
+    const res = await api('/api/v1/cipher/vault?limit=15');
+    if (res.supported === false) {
+      sumEl.textContent = 'Encrypted vault requires updated CIPHER backend.';
+      listEl.replaceChildren();
+      return;
+    }
+    const stats = res.stats || {};
+    const recent = res.recent || [];
+    sumEl.textContent = `Fernet AES-128 Vault: ${stats.records ?? recent.length} entries · ${stats.cache_entries ?? 0} cached · Secrets scrubbed before storage`;
+    listEl.replaceChildren();
+    if (!recent.length) {
+      listEl.appendChild(el('li', { class: 'muted', text: 'No encrypted interactions stored yet.' }));
+      return;
+    }
+    for (const item of recent.slice(0, 8)) {
+      const meta = [item.provider, item.model, item.latency_ms ? `${item.latency_ms}ms` : '', item.cached ? 'cached' : '']
+        .filter(Boolean)
+        .join(' · ');
+      listEl.appendChild(
+        el('li', { class: 'artifact-item' }, [
+          el('div', { class: 'item-meta' }, [
+            el('strong', { text: `${item.prompt || '(empty)'}` }),
+            el('div', { class: 'muted', text: `${meta ? `${meta} — ` : ''}${(item.reply || '').slice(0, 120)}` }),
+          ]),
+        ])
+      );
+    }
+  } catch (err) {
+    sumEl.textContent = err.message;
+  }
 }
 
 function renderCipherLoops(loops) {
@@ -2288,15 +2712,24 @@ async function loadCipherPanel() {
   const st = await api('/api/v1/cipher/status');
   pill.textContent = st.online ? 'ONLINE' : 'OFFLINE';
   pill.classList.toggle('teal', Boolean(st.online));
+  const provs = st.health?.providers || [];
+  const activeProv = provs.find((p) => p.available && p.id !== 'ollama');
   meta.textContent = st.online
-    ? `Local Ollama active (${st.health?.local_llm?.chat_model || 'local'}) · 0 third-party cloud`
+    ? (st.health?.local_llm?.available
+        ? `Ollama (${st.health.local_llm.chat_model || 'local'}) + Multi-Provider Vault active`
+        : activeProv
+          ? `${activeProv.label || activeProv.id} active (${st.health?.provider_settings?.privacy_mode || 'hybrid'})`
+          : 'OS Engine & Encrypted Vault active')
     : 'CIPHER is offline. Tap "Start CIPHER" to launch locally.';
 
   if (!st.online) {
     document.getElementById('cipher-traps-list').replaceChildren();
     document.getElementById('cipher-loops-list').replaceChildren();
+    document.getElementById('cipher-vault-list').replaceChildren();
     return;
   }
+
+  await Promise.all([loadCipherProviders(), loadCipherVault()]);
 
   try {
     const mRes = await api('/api/v1/cipher/models');
@@ -2407,6 +2840,38 @@ document.getElementById('cipher-save-models-btn').addEventListener('click', asyn
   }
 });
 
+async function saveCipherProviderConfig() {
+  try {
+    const res = await api('/api/v1/cipher/providers', {
+      method: 'POST',
+      body: JSON.stringify({
+        preferred_provider: document.getElementById('cipher-provider-select').value,
+        privacy_mode: document.getElementById('cipher-privacy-select').value,
+        cache_enabled: document.getElementById('cipher-cache-chk').checked,
+      }),
+    });
+    renderProviderData(res);
+    showToast('Updated AI provider & privacy mode.');
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+document.getElementById('cipher-save-providers-btn').addEventListener('click', saveCipherProviderConfig);
+document.getElementById('cipher-provider-select').addEventListener('change', saveCipherProviderConfig);
+document.getElementById('cipher-privacy-select').addEventListener('change', saveCipherProviderConfig);
+document.getElementById('cipher-cache-chk').addEventListener('change', saveCipherProviderConfig);
+document.getElementById('cipher-vault-refresh-btn').addEventListener('click', loadCipherVault);
+document.getElementById('cipher-vault-clear-btn').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/v1/cipher/vault', { method: 'DELETE' });
+    showToast(`Cleared ${res.cleared_records ?? 0} encrypted vault entries.`);
+    await loadCipherVault();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
 document.getElementById('cipher-chat-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
@@ -2414,18 +2879,30 @@ document.getElementById('cipher-chat-form').addEventListener('submit', async (e)
   const msg = input.value.trim();
   input.value = '';
   appendCipherChat('user', msg);
+  const botNode = appendCipherChat('jarvis', 'Thinking...', 'streaming');
   try {
-    const res = await api('/api/v1/cipher/chat', {
-      method: 'POST',
-      timeoutMs: 120000,
-      body: JSON.stringify({
-        message: msg,
-        model: document.getElementById('cipher-chat-model').value || null,
-      }),
-    });
-    appendCipherChat('jarvis', res.reply || JSON.stringify(res), res.model || res.action || '');
+    const chatModel = document.getElementById('cipher-chat-model').value || null;
+    const provider = document.getElementById('cipher-provider-select').value || null;
+    const res = await streamCipherPrompt(
+      msg,
+      chatModel,
+      provider,
+      (m) => {
+        const tag = [m.provider, m.model].filter(Boolean).join(' · ') || 'streaming';
+        updateCipherChatNode(botNode, botNode.bodyEl.textContent === 'Thinking...' ? '' : botNode.bodyEl.textContent, tag);
+      },
+      (textSoFar, m) => {
+        const tag = [m.provider, m.model].filter(Boolean).join(' · ') || 'streaming';
+        updateCipherChatNode(botNode, textSoFar, tag);
+      }
+    );
+    const doneTag = [res.provider, res.model, res.latency_ms ? `${res.latency_ms}ms` : '', res.cached ? 'cached' : '', res.action]
+      .filter(Boolean)
+      .join(' · ');
+    updateCipherChatNode(botNode, res.reply, doneTag);
+    await loadCipherVault();
   } catch (err) {
-    appendCipherChat('jarvis', err.message, 'error');
+    updateCipherChatNode(botNode, err.message, 'error');
   }
 });
 

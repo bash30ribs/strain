@@ -199,6 +199,12 @@ def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
     assert "innerHTML" not in js
     assert "fetchWithTimeout" in js
     assert "copyText" in js
+    assert 'data-focus="gpu"' in html
+    assert 'data-focus="storage"' in html
+    assert 'id="home-vitals-inspector"' in html
+    assert 'id="cipher-provider-select"' in html
+    assert 'id="cipher-privacy-select"' in html
+    assert 'id="cipher-vault-list"' in html
     assert "strain-pwa-v2-3-0" in sw
     assert "/static/app.js?v=2.3.0" in html
 
@@ -529,3 +535,227 @@ print('{{"type": "done"}}')
                 p.wait(timeout=4.0)
             except subprocess.TimeoutExpired:
                 p.kill()
+
+
+def test_gpu_storage_telemetry_and_inspector_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import strain.laptop as laptop_mod
+
+    home = tmp_path / "home"
+    big_dir = home / "BigFolder"
+    big_dir.mkdir(parents=True)
+    (big_dir / "blob.bin").write_bytes(b"x" * 65536)
+
+    monkeypatch.setattr(laptop_mod.shutil, "which", lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None)
+    monkeypatch.setattr(
+        laptop_mod.subprocess,
+        "check_output",
+        lambda *a, **kw: "NVIDIA GeForce RTX 4060, 27, 1024, 8188, 54.0\n",
+    )
+
+    gpu = laptop_mod.get_gpu_stats(force_refresh=True)
+    assert gpu["available"] is True
+    assert gpu["name"] == "NVIDIA GeForce RTX 4060"
+    assert gpu["utilization_percent"] == 27
+    assert gpu["memory_used_mb"] == 1024
+    assert gpu["memory_total_mb"] == 8188
+    assert gpu["temperature_c"] == 54.0
+
+    store = StateStore(state_dir=tmp_path / "state")
+    tok = store.get_or_create_token()
+    app = create_app(state_store=store, home_dir=home)
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/laptop/telemetry").status_code == 401
+        assert client.post("/api/v1/auth/login", json={"token": tok}).status_code == 200
+
+        meta = client.get("/api/v1/meta").json()
+        assert {"gpu-telemetry", "cipher-providers", "cipher-vault", "cipher-stream"}.issubset(set(meta["capabilities"]))
+
+        ov = client.get("/api/v1/overview").json()
+        assert ov["metrics"]["gpu"]["name"] == "NVIDIA GeForce RTX 4060"
+        assert "disk_used_gb" in ov["metrics"]
+
+        for focus in ("cpu", "ram", "gpu", "storage", "battery", "audio"):
+            r = client.get(f"/api/v1/laptop/telemetry?focus={focus}")
+            assert r.status_code == 200
+            data = r.json()
+            assert data["focus"] == focus
+            if focus == "storage":
+                assert any(item["name"] == "BigFolder" for item in data["items"])
+                assert data["mounts"]
+
+
+def test_cipher_providers_vault_and_streaming_routes(tmp_path: Path) -> None:
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    state_box: dict[str, object] = {
+        "preferred_provider": "auto",
+        "privacy_mode": "hybrid",
+        "cache_enabled": True,
+        "vault_records": [
+            {
+                "id": "v1",
+                "prompt": "hello redacted",
+                "reply": "hi there",
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "latency_ms": 42.5,
+                "cached": False,
+            }
+        ],
+    }
+
+    class _MockCipherHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _send_json(self, code: int, obj: dict) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._send_json(200, {"status": "ok", "local_llm": {"available": True, "chat_model": "qwen2.5"}})
+            elif self.path == "/api/v1/providers":
+                self._send_json(
+                    200,
+                    {
+                        "providers": [
+                            {"id": "ollama", "label": "Local Ollama", "available": True, "local_only": True},
+                            {"id": "openai", "label": "OpenAI (ChatGPT API)", "available": True, "local_only": False},
+                        ],
+                        "settings": {
+                            "preferred_provider": state_box["preferred_provider"],
+                            "privacy_mode": state_box["privacy_mode"],
+                            "cache_enabled": state_box["cache_enabled"],
+                        },
+                        "vault": {"enabled": True, "records": len(state_box["vault_records"]), "cache_entries": 1},
+                    },
+                )
+            elif self.path.startswith("/api/v1/vault"):
+                recs = state_box["vault_records"]
+                self._send_json(
+                    200,
+                    {
+                        "stats": {"enabled": True, "records": len(recs), "cache_entries": 1},
+                        "recent": recs,
+                    },
+                )
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_DELETE(self) -> None:
+            if self.path.startswith("/api/v1/vault"):
+                cleared = len(state_box["vault_records"])
+                state_box["vault_records"] = []
+                self._send_json(200, {"cleared_records": cleared, "stats": {"enabled": True, "records": 0, "cache_entries": 0}})
+            else:
+                self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            if self.path == "/api/v1/providers":
+                if body.get("preferred_provider") is not None:
+                    state_box["preferred_provider"] = body["preferred_provider"]
+                if body.get("privacy_mode") is not None:
+                    state_box["privacy_mode"] = body["privacy_mode"]
+                if body.get("cache_enabled") is not None:
+                    state_box["cache_enabled"] = bool(body["cache_enabled"])
+                self._send_json(
+                    200,
+                    {
+                        "settings": {
+                            "preferred_provider": state_box["preferred_provider"],
+                            "privacy_mode": state_box["privacy_mode"],
+                            "cache_enabled": state_box["cache_enabled"],
+                        },
+                        "providers": [
+                            {"id": "ollama", "label": "Local Ollama", "available": True, "local_only": True},
+                            {"id": "openai", "label": "OpenAI (ChatGPT API)", "available": state_box["privacy_mode"] != "local_only", "local_only": False},
+                        ],
+                    },
+                )
+            elif self.path == "/api/v1/stream":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                prov = body.get("provider") or "openai"
+                frames = (
+                    f'event: meta\ndata: {{"provider": "{prov}", "model": "gpt-4o-mini"}}\n\n'
+                    'event: token\ndata: {"delta": "Hello "}\n\n'
+                    'event: token\ndata: {"delta": "Strain!"}\n\n'
+                    f'event: done\ndata: {{"reply": "Hello Strain!", "provider": "{prov}", "model": "gpt-4o-mini", "latency_ms": 12.3}}\n\n'
+                ).encode("utf-8")
+                self.wfile.write(frames)
+                self.wfile.flush()
+            elif self.path == "/chat":
+                self._send_json(
+                    200,
+                    {
+                        "reply": f"Mock reply ({body.get('provider') or 'auto'})",
+                        "provider": body.get("provider") or "auto",
+                        "model": body.get("model") or "qwen2.5",
+                    },
+                )
+            else:
+                self._send_json(404, {"error": "not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockCipherHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        store = StateStore(state_dir=tmp_path / "state")
+        tok = store.get_or_create_token()
+        home = tmp_path / "home"
+        home.mkdir()
+        bridge = CipherBridge(base_url=f"http://127.0.0.1:{port}", cipher_dir=tmp_path / "missing")
+        app = create_app(state_store=store, home_dir=home, cipher_bridge=bridge)
+
+        with TestClient(app) as client:
+            assert client.get("/api/v1/cipher/providers").status_code == 401
+            assert client.get("/api/v1/cipher/vault").status_code == 401
+            assert client.post("/api/v1/auth/login", json={"token": tok}).status_code == 200
+
+            p_res = client.get("/api/v1/cipher/providers")
+            assert p_res.status_code == 200
+            p_json = p_res.json()
+            assert p_json["supported"] is True
+            assert p_json["settings"]["privacy_mode"] == "hybrid"
+
+            upd = client.post(
+                "/api/v1/cipher/providers",
+                json={"preferred_provider": "ollama", "privacy_mode": "local_only", "cache_enabled": False},
+            )
+            assert upd.status_code == 200
+            assert upd.json()["settings"]["privacy_mode"] == "local_only"
+            assert upd.json()["settings"]["preferred_provider"] == "ollama"
+
+            v_res = client.get("/api/v1/cipher/vault")
+            assert v_res.status_code == 200
+            assert v_res.json()["stats"]["records"] == 1
+
+            del_res = client.delete("/api/v1/cipher/vault")
+            assert del_res.status_code == 200
+            assert del_res.json()["cleared_records"] == 1
+
+            c_res = client.post("/api/v1/cipher/chat", json={"message": "hi", "provider": "openai"})
+            assert c_res.status_code == 200
+            assert c_res.json()["provider"] == "openai"
+
+            s_res = client.post("/api/v1/cipher/stream", json={"message": "hi", "provider": "openai"})
+            assert s_res.status_code == 200
+            assert "text/event-stream" in s_res.headers.get("content-type", "")
+            assert "Hello Strain!" in s_res.text
+            assert '"delta": "Hello "' in s_res.text
+    finally:
+        srv.shutdown()
+        srv.server_close()

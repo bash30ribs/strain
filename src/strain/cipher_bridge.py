@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -104,7 +104,12 @@ class CipherBridge:
         try:
             with httpx.Client(timeout=timeout) as client:
                 resp = client.request(method, url, json=json_body)
-            data = resp.json() if resp.content else {}
+            data: Any = {}
+            if resp.content:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = {"error": resp.text.strip()[:240] or f"HTTP {resp.status_code}"}
             if not isinstance(data, dict):
                 data = {"data": data}
             return resp.status_code, data
@@ -125,7 +130,12 @@ class CipherBridge:
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.request(method, url, json=json_body)
-            data = resp.json() if resp.content else {}
+            data: Any = {}
+            if resp.content:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = {"error": resp.text.strip()[:240] or f"HTTP {resp.status_code}"}
             if not isinstance(data, dict):
                 data = {"data": data}
             return resp.status_code, data
@@ -252,11 +262,125 @@ class CipherBridge:
         self._proc = None
         return {"stopped": True, "pid": pid}
 
-    async def chat(self, message: str, model: str | None = None) -> tuple[int, dict[str, Any]]:
+    async def chat(
+        self,
+        message: str,
+        model: str | None = None,
+        provider: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
         body: dict[str, Any] = {"message": message}
         if model:
             body["model"] = model
+        if provider:
+            body["provider"] = provider
         return await self._request_async("POST", "/chat", json_body=body, timeout=120.0)
+
+    async def providers(self) -> tuple[int, dict[str, Any]]:
+        code, data = await self._request_async("GET", "/api/v1/providers", timeout=5.0)
+        if code in {404, 405}:
+            return 200, {
+                "supported": False,
+                "providers": [
+                    {
+                        "id": "ollama",
+                        "label": "Local Ollama (On-Device)",
+                        "available": True,
+                        "configured": True,
+                        "local_only": True,
+                        "default_model": None,
+                        "note": "Older CIPHER engine detected (local-only mode)",
+                    }
+                ],
+                "settings": {"preferred_provider": "ollama", "privacy_mode": "local_only", "cache_enabled": False},
+                "vault": {"enabled": False},
+            }
+        return code, {"supported": True, **data}
+
+    async def set_provider_config(
+        self,
+        *,
+        preferred_provider: str | None = None,
+        privacy_mode: str | None = None,
+        cache_enabled: bool | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {}
+        if preferred_provider is not None:
+            body["preferred_provider"] = preferred_provider
+        if privacy_mode is not None:
+            body["privacy_mode"] = privacy_mode
+        if cache_enabled is not None:
+            body["cache_enabled"] = cache_enabled
+        code, data = await self._request_async("POST", "/api/v1/providers", json_body=body, timeout=5.0)
+        if code in {404, 405}:
+            return 501, {"ok": False, "supported": False, "error": "Installed CIPHER engine does not support provider switching yet."}
+        return code, {"supported": True, **data}
+
+    async def vault_status(self, limit: int = 20) -> tuple[int, dict[str, Any]]:
+        code, data = await self._request_async("GET", f"/api/v1/vault?limit={max(1, min(limit, 100))}", timeout=5.0)
+        if code in {404, 405}:
+            return 200, {"supported": False, "stats": {"enabled": False}, "recent": []}
+        return code, {"supported": True, **data}
+
+    async def vault_clear(self) -> tuple[int, dict[str, Any]]:
+        code, data = await self._request_async("DELETE", "/api/v1/vault", timeout=5.0)
+        if code in {404, 405}:
+            return 501, {"ok": False, "supported": False, "error": "Installed CIPHER engine does not include encrypted vault API."}
+        return code, {"supported": True, **data}
+
+    async def stream_chat(
+        self,
+        message: str,
+        model: str | None = None,
+        provider: str | None = None,
+    ) -> AsyncIterator[str]:
+        """Proxy CIPHER SSE token stream over loopback, falling back to `/chat` if unavailable."""
+        import json as _json
+
+        body: dict[str, Any] = {"message": message}
+        if model:
+            body["model"] = model
+        if provider:
+            body["provider"] = provider
+
+        def _sse(event: str, payload: dict[str, Any]) -> str:
+            return f"event: {event}\ndata: {_json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        url = f"{self.base_url}/api/v1/stream"
+        try:
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                async with client.stream("POST", url, json=body) as resp:
+                    if resp.status_code in {404, 405}:
+                        code, data = await self.chat(message, model=model, provider=provider)
+                        if code >= 400:
+                            yield _sse("error", {"error": data.get("error") or data.get("detail") or f"HTTP {code}"})
+                            return
+                        reply = data.get("reply") or ""
+                        meta = {
+                            "action": data.get("action"),
+                            "provider": data.get("provider") or "ollama",
+                            "model": data.get("model"),
+                            "cached": bool(data.get("cached", False)),
+                            "latency_ms": data.get("latency_ms"),
+                            "local_only": bool(data.get("local_only", True)),
+                        }
+                        yield _sse("meta", meta)
+                        if reply:
+                            yield _sse("token", {"delta": reply})
+                        yield _sse("done", {"reply": reply, **meta})
+                        return
+                    if resp.status_code >= 400:
+                        raw = (await resp.aread()).decode("utf-8", errors="replace")
+                        try:
+                            err_obj = _json.loads(raw) if raw else {}
+                        except ValueError:
+                            err_obj = {"error": raw}
+                        yield _sse("error", {"error": err_obj.get("error") or err_obj.get("detail") or f"HTTP {resp.status_code}"})
+                        return
+                    async for chunk in resp.aiter_text():
+                        if chunk:
+                            yield chunk
+        except httpx.HTTPError as exc:
+            raise CipherUnavailableError(f"Local CIPHER is offline at {self.base_url}: {exc}") from exc
 
     async def reset_chat(self) -> tuple[int, dict[str, Any]]:
         return await self._request_async("POST", "/reset", timeout=5.0)

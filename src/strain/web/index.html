@@ -51,27 +51,58 @@
     <!-- ── HOME: Consumer-friendly Vitals, Quick Actions, Open Apps & Instant Jarvis ── -->
     <section role="tabpanel" id="panel-home" aria-labelledby="tab-home">
       <div class="vitals-grid" aria-label="Live laptop health">
-        <article class="vital-card">
+        <button type="button" class="vital-card vital-btn" data-focus="cpu" aria-expanded="false">
           <span class="vital-label">CPU Load</span>
           <strong class="vital-value" id="vital-cpu">—%</strong>
+          <span class="vital-sub" id="vital-cpu-sub">Tap for top CPU apps</span>
           <progress class="meter" id="meter-cpu" max="100" value="0" aria-label="CPU load"></progress>
-        </article>
-        <article class="vital-card">
+        </button>
+        <button type="button" class="vital-card vital-btn" data-focus="ram" aria-expanded="false">
           <span class="vital-label">Memory</span>
           <strong class="vital-value" id="vital-ram">—</strong>
+          <span class="vital-sub" id="vital-ram-sub">Tap for top RAM apps</span>
           <progress class="meter cobalt" id="meter-ram" max="100" value="0" aria-label="Memory used"></progress>
-        </article>
-        <article class="vital-card">
+        </button>
+        <button type="button" class="vital-card vital-btn" data-focus="gpu" aria-expanded="false">
+          <span class="vital-label">GPU</span>
+          <strong class="vital-value" id="vital-gpu">—%</strong>
+          <span class="vital-sub" id="vital-gpu-sub">Tap for GPU &amp; VRAM</span>
+          <progress class="meter cobalt" id="meter-gpu" max="100" value="0" aria-label="GPU utilization"></progress>
+        </button>
+        <button type="button" class="vital-card vital-btn" data-focus="storage" aria-expanded="false">
+          <span class="vital-label">Storage</span>
+          <strong class="vital-value" id="vital-disk">—%</strong>
+          <span class="vital-sub" id="vital-disk-sub">Tap for top folders</span>
+          <progress class="meter" id="meter-disk" max="100" value="0" aria-label="Storage used"></progress>
+        </button>
+        <button type="button" class="vital-card vital-btn" data-focus="battery" aria-expanded="false">
           <span class="vital-label">Battery</span>
           <strong class="vital-value" id="vital-bat">—</strong>
+          <span class="vital-sub" id="vital-bat-sub">Tap for power details</span>
           <progress class="meter ok" id="meter-bat" max="100" value="0" aria-label="Battery charge"></progress>
-        </article>
-        <article class="vital-card">
+        </button>
+        <button type="button" class="vital-card vital-btn" data-focus="audio" aria-expanded="false">
           <span class="vital-label">Audio</span>
           <strong class="vital-value" id="vital-vol">—</strong>
+          <span class="vital-sub" id="vital-vol-sub">Tap for volume status</span>
           <progress class="meter" id="meter-vol" max="100" value="0" aria-label="Audio volume"></progress>
-        </article>
+        </button>
       </div>
+
+      <section id="home-vitals-inspector" class="card stack-gap mt-md" aria-live="polite" hidden>
+        <div class="card-head wrap-head">
+          <div>
+            <h2 id="vitals-inspector-title">Telemetry Details</h2>
+            <p class="muted" id="vitals-inspector-sub">Live resource consumers</p>
+          </div>
+          <div class="action-row">
+            <button type="button" id="vitals-inspector-refresh" class="btn secondary">Refresh</button>
+            <button type="button" id="vitals-inspector-ask" class="btn secondary">Ask Jarvis</button>
+            <button type="button" id="vitals-inspector-close" class="btn secondary">Close</button>
+          </div>
+        </div>
+        <ul id="vitals-inspector-list" class="artifact-list fs-list"></ul>
+      </section>
 
       <div class="grid-two mt-md">
         <section class="card stack-gap">
@@ -144,9 +175,11 @@
             </form>
             <div class="chip-row">
               <button type="button" class="chip-btn home-prompt-chip" data-prompt="running apps">Running apps</button>
+              <button type="button" class="chip-btn home-prompt-chip" data-prompt="cpu usage">Top CPU</button>
               <button type="button" class="chip-btn home-prompt-chip" data-prompt="what is using my ram">Top RAM</button>
+              <button type="button" class="chip-btn home-prompt-chip" data-prompt="gpu usage">GPU</button>
+              <button type="button" class="chip-btn home-prompt-chip" data-prompt="disk space">Storage</button>
               <button type="button" class="chip-btn home-prompt-chip" data-prompt="battery status">Battery</button>
-              <button type="button" class="chip-btn home-prompt-chip" data-prompt="system uptime">Uptime</button>
             </div>
             <p id="home-jarvis-reply" class="reply-box" aria-live="polite">Ready — ask CIPHER cleanly on localhost.</p>
           </section>
@@ -256,6 +289,51 @@
               </div>
             </div>
           </form>
+
+          <details open>
+            <summary>AI Provider &amp; Privacy Guard</summary>
+            <div class="stack-gap mt-md">
+              <div class="field-pair">
+                <div class="field">
+                  <label for="cipher-provider-select">AI Provider</label>
+                  <select id="cipher-provider-select">
+                    <option value="auto">Auto (Fastest Available)</option>
+                    <option value="ollama">Local Ollama (On-Device)</option>
+                    <option value="openai">OpenAI (ChatGPT API)</option>
+                    <option value="anthropic">Anthropic (Claude API)</option>
+                    <option value="claude_cli">Claude CLI (Official)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cipher-privacy-select">Privacy Mode</label>
+                  <select id="cipher-privacy-select">
+                    <option value="hybrid">Hybrid (Opt-in AI + Redaction)</option>
+                    <option value="local_only">Strict Local-Only</option>
+                  </select>
+                </div>
+              </div>
+              <div class="action-row">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="cipher-cache-chk" checked>
+                  <span>Prompt Cache</span>
+                </label>
+                <button type="button" id="cipher-save-providers-btn" class="btn secondary">Apply AI Policy</button>
+              </div>
+              <p class="muted" id="cipher-provider-note">Checking provider capabilities...</p>
+            </div>
+          </details>
+
+          <details>
+            <summary>Encrypted Vault &amp; Redacted History</summary>
+            <div class="stack-gap mt-md">
+              <p class="muted" id="cipher-vault-summary">Vault status pending...</p>
+              <div class="action-row">
+                <button type="button" id="cipher-vault-refresh-btn" class="btn secondary">Refresh Vault</button>
+                <button type="button" id="cipher-vault-clear-btn" class="btn danger">Clear Vault</button>
+              </div>
+              <ul id="cipher-vault-list" class="artifact-list fs-list"></ul>
+            </div>
+          </details>
 
           <details>
             <summary>Local AI Model Settings &amp; Traps</summary>
