@@ -1601,6 +1601,30 @@ def _top_processes_sorted(sort_by: str = "cpu", limit: int = 8) -> list[dict[str
     return rows[: max(1, min(limit, 25))]
 
 
+def get_system_vitals(home_dir: Path | None = None) -> dict[str, Any]:
+    """Gather shared live workstation vitals (CPU, RAM, disk, GPU, battery, volume)."""
+    root = _home_root(home_dir)
+    mem = psutil.virtual_memory()
+    disk = psutil.disk_usage(str(root))
+    bat = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
+    vol = quick_control("volume_status", home_dir=root)
+    return {
+        "cpu_percent": read_cpu_percent(),
+        "cpu_cores": psutil.cpu_count(logical=True) or 0,
+        "memory_percent": mem.percent,
+        "memory_used_gb": round(mem.used / (1024**3), 1),
+        "memory_total_gb": round(mem.total / (1024**3), 1),
+        "disk_percent": round(disk.percent, 1),
+        "disk_used_gb": round(disk.used / (1024**3), 1),
+        "disk_total_gb": round(disk.total / (1024**3), 1),
+        "gpu": get_gpu_stats(),
+        "battery_percent": round(bat.percent) if bat else None,
+        "battery_plugged": bool(bat.power_plugged) if bat else None,
+        "volume_percent": vol.get("volume"),
+        "muted": vol.get("muted"),
+    }
+
+
 def inspect_telemetry(focus: str = "cpu", *, home_dir: Path | None = None) -> dict[str, Any]:
     """Return focused live resource telemetry & top consumers without triggering background loops."""
     kind = (focus or "cpu").strip().lower()
@@ -1608,50 +1632,33 @@ def inspect_telemetry(focus: str = "cpu", *, home_dir: Path | None = None) -> di
         kind = "cpu"
 
     root = _home_root(home_dir)
-    cpu_pct = read_cpu_percent()
-    cpu_cores = psutil.cpu_count(logical=True) or 0
-    mem = psutil.virtual_memory()
-    disk = psutil.disk_usage(str(root))
-    bat = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
-    gpu = get_gpu_stats()
-    vol = quick_control("volume_status", home_dir=root)
-
-    base_summary = {
-        "cpu_percent": cpu_pct,
-        "cpu_cores": cpu_cores,
-        "memory_percent": mem.percent,
-        "memory_used_gb": round(mem.used / (1024**3), 1),
-        "memory_total_gb": round(mem.total / (1024**3), 1),
-        "disk_percent": round(disk.percent, 1),
-        "disk_used_gb": round(disk.used / (1024**3), 1),
-        "disk_total_gb": round(disk.total / (1024**3), 1),
-        "gpu": gpu,
-        "battery_percent": round(bat.percent) if bat else None,
-        "battery_plugged": bool(bat.power_plugged) if bat else None,
-        "volume_percent": vol.get("volume"),
-        "muted": vol.get("muted"),
-    }
-
+    base_summary = get_system_vitals(home_dir=root)
+    gpu = base_summary["gpu"]
     payload: dict[str, Any] = {"focus": kind, "summary": base_summary, "items": [], "mounts": []}
 
     if kind == "cpu":
-        payload["title"] = f"CPU · {cpu_pct}% ({cpu_cores} cores)"
+        payload["title"] = f"CPU · {base_summary['cpu_percent']}% ({base_summary['cpu_cores']} cores)"
         payload["items"] = _top_processes_sorted("cpu", limit=8)
     elif kind == "ram":
-        payload["title"] = f"Memory · {base_summary['memory_used_gb']}/{base_summary['memory_total_gb']} GB ({mem.percent}%)"
+        payload["title"] = (
+            f"Memory · {base_summary['memory_used_gb']}/{base_summary['memory_total_gb']} GB "
+            f"({base_summary['memory_percent']}%)"
+        )
         payload["items"] = _top_processes_sorted("ram", limit=8)
     elif kind == "gpu":
         if gpu.get("available"):
             util = gpu.get("utilization_percent")
-            vram_u = gpu.get("memory_used_mb")
-            vram_t = gpu.get("memory_total_mb")
+            vram_u, vram_t = gpu.get("memory_used_mb"), gpu.get("memory_total_mb")
             vram_txt = f" · VRAM {vram_u}/{vram_t} MiB" if vram_u is not None and vram_t else ""
             temp_txt = f" · {gpu['temperature_c']}°C" if gpu.get("temperature_c") is not None else ""
             payload["title"] = f"{gpu.get('name') or 'GPU'} · {util if util is not None else '—'}%{vram_txt}{temp_txt}"
         else:
             payload["title"] = gpu.get("name") or "No hardware GPU telemetry detected"
     elif kind == "storage":
-        payload["title"] = f"Storage · {base_summary['disk_used_gb']}/{base_summary['disk_total_gb']} GB ({round(disk.percent, 1)}%)"
+        payload["title"] = (
+            f"Storage · {base_summary['disk_used_gb']}/{base_summary['disk_total_gb']} GB "
+            f"({base_summary['disk_percent']}%)"
+        )
         payload["items"] = _scan_top_home_folders(home_dir=root, max_items=6)
         mounts: list[dict[str, Any]] = []
         try:
@@ -1675,14 +1682,14 @@ def inspect_telemetry(focus: str = "cpu", *, home_dir: Path | None = None) -> di
             pass
         payload["mounts"] = mounts[:6]
     elif kind == "battery":
-        if bat:
-            state = "Plugged in" if bat.power_plugged else "On battery"
-            payload["title"] = f"Battery · {round(bat.percent)}% ({state})"
+        bat_pct = base_summary["battery_percent"]
+        if bat_pct is not None:
+            state = "Plugged in" if base_summary["battery_plugged"] else "On battery"
+            payload["title"] = f"Battery · {bat_pct}% ({state})"
         else:
             payload["title"] = "Power · AC Power (no battery sensor)"
     elif kind == "audio":
-        v = vol.get("volume")
-        m = vol.get("muted")
+        v, m = base_summary["volume_percent"], base_summary["muted"]
         payload["title"] = "Audio · Muted" if m else (f"Audio · {v}%" if v is not None else "Audio · Unavailable")
 
     return payload

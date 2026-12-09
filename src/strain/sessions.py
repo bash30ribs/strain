@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from strain.probe import AdbDeviceInfo, CommandRunner, default_runner, probe_adb, probe_agy
 
 _SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,47}$")
+_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{6,80}$")
 _SPECIAL_KEYS = {
     "Enter",
     "C-c",
@@ -299,13 +300,55 @@ def start_tmux_session(
     cmd = ["tmux", "new-session", "-d", "-s", sess, "-c", ws_info.repo_root]
     if command:
         cmd.append(shlex.join(command))
-    res = runner(cmd, 5.0)
-    if not res.ok:
-        raise RuntimeError(f"Failed to create tmux session '{sess}': {res.stderr.strip() or res.stdout.strip()}")
+    if runner is default_runner:
+        from strain.laptop import desktop_env
+
+        resolved_tmux = shutil.which("tmux") or "tmux"
+        proc = subprocess.run(
+            [resolved_tmux, *cmd[1:]],
+            capture_output=True,
+            text=True,
+            env=desktop_env(),
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to create tmux session '{sess}': {proc.stderr.strip() or proc.stdout.strip()}")
+    else:
+        res = runner(cmd, 5.0)
+        if not res.ok:
+            raise RuntimeError(f"Failed to create tmux session '{sess}': {res.stderr.strip() or res.stdout.strip()}")
     for item in list_tmux_sessions(runner=runner):
         if item.name == sess:
             return item
     return TmuxSessionInfo(name=sess, current_path=ws_info.repo_root)
+
+
+def discover_default_workspace(home_dir: Path | None = None) -> str | None:
+    """Return a valid Git repository path inside `home_dir` as a fallback workspace for mobile."""
+    candidates = [Path(__file__).resolve().parents[2]]
+    for cand in candidates:
+        try:
+            info = validate_workspace(cand, require_git=True, home_dir=home_dir)
+            return info.path
+        except WorkspaceGuardError:
+            continue
+    return None
+
+
+def clean_agy_conversations(
+    conv_ids: list[str] | set[str],
+    runner: CommandRunner = default_runner,
+) -> int:
+    """Delete ephemeral remote Antigravity conversation IDs so IDE never replays stale phone history."""
+    cleaned = [cid.strip() for cid in conv_ids if isinstance(cid, str) and _SAFE_CONV_ID_RE.fullmatch(cid.strip())]
+    if not cleaned:
+        return 0
+    agy_info = probe_agy(runner)
+    if not agy_info.installed or not agy_info.path:
+        return 0
+    res = runner([agy_info.path, "conversations", "clean", "--yes", *cleaned], 8.0)
+    return len(cleaned) if res.ok else 0
 
 
 def capture_tmux_pane(session_name: str, lines: int = 250, runner: CommandRunner = default_runner) -> str:

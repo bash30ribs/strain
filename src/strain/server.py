@@ -54,9 +54,10 @@ from strain.laptop import (
     LaptopPermissionError,
     close_window_or_app,
     create_directory,
+    desktop_env,
     focus_window,
     get_clipboard_text,
-    get_gpu_stats,
+    get_system_vitals,
     inspect_telemetry,
     launch_app_or_url,
     list_directory,
@@ -66,7 +67,6 @@ from strain.laptop import (
     list_user_services,
     open_terminal_in_dir,
     quick_control,
-    read_cpu_percent,
     read_file_preview,
     resolve_download_file,
     run_privacy_self_check,
@@ -83,6 +83,8 @@ from strain.sessions import (
     WorkspaceGuardError,
     build_agy_invocation,
     capture_tmux_pane,
+    clean_agy_conversations,
+    discover_default_workspace,
     get_git_diff,
     get_git_status,
     kill_tmux_session,
@@ -114,6 +116,9 @@ class AgyJob:
     returncode: int | None = None
     lines: list[str] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
+    reply: str = ""
+    conversation_id: str | None = None
+    source: str = "desktop"
     finished_at: str | None = None
 
 
@@ -171,7 +176,7 @@ class TmuxKeysPayload(BaseModel):
 
 
 class AgyRunPayload(BaseModel):
-    workspace: str
+    workspace: str = ""
     prompt: str = Field(min_length=1)
     mode: str = "accept-edits"
     sandbox: bool = True
@@ -691,46 +696,38 @@ def create_app(
         return resp
 
     async def api_overview(request: Request) -> JSONResponse:
+        cleared_mobile = False
+        mem_state = request.app.state.mobile_mem
+        if _detect_client_kind(request) == "desktop" and mem_state.get("dirty"):
+            res = await _purge_mobile_memory(request)
+            cleared_mobile = bool(res.get("cleared"))
+
         report: HostReport = await asyncio.to_thread(probe_host, sys_root=sys_root, home_dir=home_dir)
         cfg = store.load_config()
         sessions = await asyncio.to_thread(list_tmux_sessions)
-        mem = psutil.virtual_memory()
-        disk = psutil.disk_usage(str(home_dir or Path.home()))
-        bat = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
-        vol_info = await asyncio.to_thread(quick_control, "volume_status", home_dir=home_dir)
-        uptime_secs = max(0, int(time.time() - psutil.boot_time()))
-        cpu = read_cpu_percent()
-        cpu_cores = psutil.cpu_count(logical=True) or 0
-        gpu = await asyncio.to_thread(get_gpu_stats)
+        vitals = await asyncio.to_thread(get_system_vitals, home_dir=home_dir)
+        vitals["uptime_seconds"] = max(0, int(time.time() - psutil.boot_time()))
+        suggested_ws = cfg.active_project or (await asyncio.to_thread(discover_default_workspace, home_dir))
         return _ok_json(
             {
                 "server_version": __version__,
                 "host": report.model_dump(),
-                "metrics": {
-                    "cpu_percent": cpu,
-                    "cpu_cores": cpu_cores,
-                    "memory_percent": mem.percent,
-                    "memory_used_gb": round(mem.used / (1024**3), 1),
-                    "memory_total_gb": round(mem.total / (1024**3), 1),
-                    "disk_percent": round(disk.percent, 1),
-                    "disk_used_gb": round(disk.used / (1024**3), 1),
-                    "disk_total_gb": round(disk.total / (1024**3), 1),
-                    "gpu": gpu,
-                    "battery_percent": round(bat.percent) if bat else None,
-                    "battery_plugged": bool(bat.power_plugged) if bat else None,
-                    "volume_percent": vol_info.get("volume"),
-                    "muted": vol_info.get("muted"),
-                    "uptime_seconds": uptime_secs,
-                },
+                "metrics": vitals,
                 "inhibit": {
                     "active": request.app.state.inhibit.active,
                     "pid": request.app.state.inhibit.pid,
                 },
                 "projects": cfg.projects,
-                "active_project": cfg.active_project,
+                "active_project": cfg.active_project or suggested_ws,
+                "suggested_workspace": suggested_ws,
+                "mobile_memory_cleared": cleared_mobile,
                 "tmux_sessions": [s.model_dump() for s in sessions],
             }
         )
+
+    async def api_session_clear_mobile_memory(request: Request) -> JSONResponse:
+        res = await _purge_mobile_memory(request, force=True)
+        return _ok_json(res)
 
     async def api_projects_list(request: Request) -> JSONResponse:
         cfg = store.load_config()
@@ -979,11 +976,70 @@ def create_app(
         finally:
             reader_task.cancel()
 
-    async def _run_agy_job(job: AgyJob, ws_path: str) -> None:
+    def _detect_client_kind(request: Request) -> str:
+        hdr = (request.headers.get("x-strain-client") or "").strip().lower()
+        if hdr in {"mobile", "desktop"}:
+            return hdr
+        ua = (request.headers.get("user-agent") or "").lower()
+        if any(k in ua for k in ("android", "iphone", "ipad", "ipod", "mobile")):
+            return "mobile"
+        return "desktop"
+
+    def _mark_mobile_memory(
+        request: Request,
+        *,
+        agy_job_id: str | None = None,
+        cipher_used: bool = False,
+    ) -> None:
+        if _detect_client_kind(request) != "mobile":
+            return
+        ms = request.app.state.mobile_mem
+        ms["dirty"] = True
+        if agy_job_id:
+            ms["agy_job_ids"].add(agy_job_id)
+        if cipher_used:
+            ms["used_cipher_chat"] = True
+
+    async def _purge_mobile_memory(request: Request, *, force: bool = False) -> dict[str, Any]:
+        ms = request.app.state.mobile_mem
+        if not ms.get("dirty") and not force:
+            return {"cleared": False, "jobs_removed": 0, "conversations_cleaned": 0, "cipher_reset": False}
+
+        jobs_removed = 0
+        for jid in list(ms.get("agy_job_ids") or ()):
+            job = request.app.state.agy_jobs.get(jid)
+            if job and (force or job.status != "running"):
+                request.app.state.agy_jobs.pop(jid, None)
+                jobs_removed += 1
+                ms["agy_job_ids"].discard(jid)
+
+        conv_ids = list(ms.get("agy_conv_ids") or ())
+        ms["agy_conv_ids"].clear()
+        convs_cleaned = await asyncio.to_thread(clean_agy_conversations, conv_ids) if conv_ids else 0
+
+        cipher_reset = False
+        if ms.get("used_cipher_chat") or force:
+            try:
+                await bridge.reset_chat()
+                cipher_reset = True
+            except CipherUnavailableError:
+                pass
+        ms["used_cipher_chat"] = False
+        if not ms.get("agy_job_ids"):
+            ms["dirty"] = False
+        return {
+            "cleared": True,
+            "jobs_removed": jobs_removed,
+            "conversations_cleaned": convs_cleaned,
+            "cipher_reset": cipher_reset,
+        }
+
+    async def _run_agy_job(job: AgyJob, ws_path: str, app_state: Any) -> None:
         agy_info = await asyncio.to_thread(probe_agy, default_runner)
         if not agy_info.installed or not agy_info.path:
             job.status = "failed"
             job.lines.append("Antigravity CLI (`agy`) is not installed.")
+            job.reply = job.lines[-1]
             job.finished_at = utc_now_iso()
             return
         chosen_mode = (
@@ -998,32 +1054,70 @@ def create_app(
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=ws_path,
+                env=desktop_env(),
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )
             assert proc.stdout is not None
+            reply_parts: list[str] = []
             while True:
                 raw_line = await proc.stdout.readline()
                 if not raw_line:
                     break
                 line = raw_line.decode("utf-8", errors="replace").rstrip("\n")
-                job.lines.append(line)
-                if len(job.lines) > 1000:
-                    job.lines = job.lines[-1000:]
+                if not line.strip():
+                    continue
                 try:
                     parsed = json.loads(line)
                     if isinstance(parsed, dict):
-                        job.events.append(parsed)
+                        ev_name = str(parsed.get("event") or "")
+                        cid = parsed.get("conversation_id") or (parsed.get("result") or {}).get("conversation_id")
+                        if isinstance(cid, str) and cid and not job.conversation_id:
+                            job.conversation_id = cid
+                            if job.source == "mobile":
+                                app_state.mobile_mem["agy_conv_ids"].add(cid)
+                        if ev_name == "init":
+                            perm = ((parsed.get("init") or {}).get("permission_mode")) or chosen_mode
+                            job.lines.append(f"Antigravity ready ({perm})")
+                        elif ev_name == "step_update":
+                            delta = ((parsed.get("step_update") or {}).get("text_delta")) or ""
+                            if delta:
+                                reply_parts.append(delta)
+                                job.reply = "".join(reply_parts).strip()
+                        elif ev_name == "result":
+                            res_obj = parsed.get("result") or {}
+                            final_resp = res_obj.get("response") or "".join(reply_parts)
+                            if final_resp:
+                                job.reply = str(final_resp).strip()
+                                job.lines.append(job.reply)
+                            elif res_obj.get("status"):
+                                job.lines.append(f"Status: {res_obj['status']}")
+                        else:
+                            job.lines.append(line)
+                        if ev_name != "init":
+                            job.events.append(parsed)
+                        continue
                 except json.JSONDecodeError:
                     pass
+                job.lines.append(line)
+                if len(job.lines) > 1000:
+                    job.lines = job.lines[-1000:]
             rc = await proc.wait()
             job.returncode = rc
+            joined = "\n".join(job.lines)
+            if rc != 0 and "authentication required" in joined.lower():
+                job.reply = "Antigravity CLI authentication required — run `agy` once on the laptop to sign in."
+                job.lines.append(job.reply)
+            elif not job.reply and job.lines:
+                job.reply = "\n".join(job.lines[-5:])
             job.status = "completed" if rc == 0 else "failed"
         except asyncio.CancelledError:
             job.status = "cancelled"
             raise
         except Exception as exc:
             job.lines.append(str(exc))
+            job.reply = str(exc)
             job.status = "failed"
         finally:
             job.finished_at = utc_now_iso()
@@ -1031,12 +1125,16 @@ def create_app(
     async def api_agy_run(request: Request) -> JSONResponse:
         try:
             payload = AgyRunPayload.model_validate(await request.json())
-            ws = await asyncio.to_thread(validate_workspace, payload.workspace, True, home_dir=home_dir)
+            raw_ws = payload.workspace.strip() or store.load_config().active_project or (
+                await asyncio.to_thread(discover_default_workspace, home_dir)
+            ) or ""
+            ws = await asyncio.to_thread(validate_workspace, raw_ws, True, home_dir=home_dir)
         except WorkspaceGuardError as exc:
             return _bad_request(str(exc), status_code=422)
         except Exception as exc:
             return _bad_request(str(exc))
 
+        client_kind = _detect_client_kind(request)
         job_id = uuid.uuid4().hex[:12]
         job = AgyJob(
             id=job_id,
@@ -1045,9 +1143,11 @@ def create_app(
             mode=payload.mode,
             sandbox=payload.sandbox,
             started_at=utc_now_iso(),
+            source=client_kind,
         )
         request.app.state.agy_jobs[job_id] = job
-        task = asyncio.create_task(_run_agy_job(job, ws.path))
+        _mark_mobile_memory(request, agy_job_id=job_id)
+        task = asyncio.create_task(_run_agy_job(job, ws.path, request.app.state))
         request.app.state.agy_tasks.add(task)
         task.add_done_callback(request.app.state.agy_tasks.discard)
         return _ok_json({"job_id": job_id, "status": job.status, "workspace": ws.path})
@@ -1064,6 +1164,8 @@ def create_app(
                 "prompt": job.prompt,
                 "status": job.status,
                 "returncode": job.returncode,
+                "reply": job.reply,
+                "conversation_id": job.conversation_id,
                 "started_at": job.started_at,
                 "finished_at": job.finished_at,
                 "lines": job.lines,
@@ -1346,83 +1448,51 @@ def create_app(
 
     # ── Laptop Access (Host Explorer, Processes, Services, App Launch) ──
 
-    async def api_laptop_fs(request: Request) -> JSONResponse:
+    def _audit(request: Request, action: str, outcome: str, detail: str = "") -> None:
         transport, e2e_used = _transport_mode(request)
-        if not store.get_privacy().files_read_enabled:
-            store.append_audit(
-                action="files_list",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail="File read disabled by privacy policy",
-            )
-            return _bad_request("File access disabled by Privacy Shield.", status_code=403)
+        store.append_audit(action=action, outcome=outcome, transport=transport, e2e=e2e_used, detail=detail)
+
+    def _privacy_gate(request: Request, allowed: bool, action: str, detail: str, msg: str) -> JSONResponse | None:
+        if allowed:
+            return None
+        _audit(request, action, "blocked", detail)
+        return _bad_request(msg, status_code=403)
+
+    def _laptop_err(exc: Exception) -> JSONResponse:
+        if isinstance(exc, LaptopPermissionError):
+            return _bad_request(str(exc), status_code=403)
+        if isinstance(exc, FileNotFoundError):
+            return _bad_request(str(exc), status_code=404)
+        return _bad_request(str(exc), status_code=422)
+
+    async def api_laptop_fs(request: Request) -> JSONResponse:
+        if denied := _privacy_gate(request, store.get_privacy().files_read_enabled, "files_list", "File read disabled", "File access disabled by Privacy Shield."):
+            return denied
         raw_path = request.query_params.get("path")
         include_hidden = request.query_params.get("hidden") in {"1", "true", "yes"}
         try:
-            data = await asyncio.to_thread(
-                list_directory,
-                raw_path,
-                home_dir=home_dir,
-                include_hidden=include_hidden,
-            )
-            return _ok_json(data)
-        except LaptopPermissionError as exc:
-            return _bad_request(str(exc), status_code=403)
-        except FileNotFoundError as exc:
-            return _bad_request(str(exc), status_code=404)
-        except LaptopPathError as exc:
-            return _bad_request(str(exc), status_code=422)
+            return _ok_json(await asyncio.to_thread(list_directory, raw_path, home_dir=home_dir, include_hidden=include_hidden))
+        except (LaptopPermissionError, FileNotFoundError, LaptopPathError) as exc:
+            return _laptop_err(exc)
 
     async def api_laptop_file_get(request: Request) -> JSONResponse:
-        transport, e2e_used = _transport_mode(request)
-        if not store.get_privacy().files_read_enabled:
-            store.append_audit(
-                action="file_read",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail="File read disabled by privacy policy",
-            )
-            return _bad_request("File access disabled by Privacy Shield.", status_code=403)
+        if denied := _privacy_gate(request, store.get_privacy().files_read_enabled, "file_read", "File read disabled", "File access disabled by Privacy Shield."):
+            return denied
         raw_path = request.query_params.get("path") or ""
         if not raw_path:
             return _bad_request("Missing query parameter `path`.", status_code=400)
         try:
             data = await asyncio.to_thread(read_file_preview, raw_path, home_dir=home_dir)
-            store.append_audit(
-                action="file_read",
-                outcome="allowed",
-                transport=transport,
-                e2e=e2e_used,
-                detail=Path(raw_path).name,
-            )
+            _audit(request, "file_read", "allowed", Path(raw_path).name)
             return _ok_json(data)
-        except LaptopPermissionError as exc:
-            store.append_audit(
-                action="file_read",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail=str(exc),
-            )
-            return _bad_request(str(exc), status_code=403)
-        except FileNotFoundError as exc:
-            return _bad_request(str(exc), status_code=404)
-        except LaptopPathError as exc:
-            return _bad_request(str(exc), status_code=422)
+        except (LaptopPermissionError, FileNotFoundError, LaptopPathError) as exc:
+            if isinstance(exc, LaptopPermissionError):
+                _audit(request, "file_read", "blocked", str(exc))
+            return _laptop_err(exc)
 
     async def api_laptop_file_raw(request: Request) -> Response:
-        transport, e2e_used = _transport_mode(request)
-        if not store.get_privacy().files_read_enabled:
-            store.append_audit(
-                action="file_download",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail="File download disabled by privacy policy",
-            )
-            return _bad_request("File access disabled by Privacy Shield.", status_code=403)
+        if denied := _privacy_gate(request, store.get_privacy().files_read_enabled, "file_download", "File download disabled", "File access disabled by Privacy Shield."):
+            return denied
         raw_path = request.query_params.get("path") or ""
         if not raw_path:
             return _bad_request("Missing query parameter `path`.", status_code=400)
@@ -1430,213 +1500,91 @@ def create_app(
         try:
             target, mime, _size = await asyncio.to_thread(resolve_download_file, raw_path, home_dir=home_dir)
             content = await asyncio.to_thread(target.read_bytes)
-            store.append_audit(
-                action="file_download",
-                outcome="allowed",
-                transport=transport,
-                e2e=e2e_used,
-                detail=target.name,
-            )
+            _audit(request, "file_download", "allowed", target.name)
             disposition = "attachment" if as_download else "inline"
             safe_name = target.name.replace('"', "")
             return Response(
                 content=content,
                 media_type=mime,
-                headers={
-                    "Content-Disposition": f'{disposition}; filename="{safe_name}"',
-                    "Cache-Control": "no-store",
-                },
+                headers={"Content-Disposition": f'{disposition}; filename="{safe_name}"', "Cache-Control": "no-store"},
             )
-        except LaptopPermissionError as exc:
-            store.append_audit(
-                action="file_download",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail=str(exc),
-            )
-            return _bad_request(str(exc), status_code=403)
-        except FileNotFoundError as exc:
-            return _bad_request(str(exc), status_code=404)
-        except LaptopPathError as exc:
-            return _bad_request(str(exc), status_code=422)
+        except (LaptopPermissionError, FileNotFoundError, LaptopPathError) as exc:
+            if isinstance(exc, LaptopPermissionError):
+                _audit(request, "file_download", "blocked", str(exc))
+            return _laptop_err(exc)
 
     async def api_laptop_file_write(request: Request) -> JSONResponse:
-        transport, e2e_used = _transport_mode(request)
-        if not store.get_privacy().files_write_enabled:
-            store.append_audit(
-                action="file_write",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail="File write disabled by privacy policy",
-            )
-            return _bad_request("File writes disabled by Privacy Shield.", status_code=403)
+        if denied := _privacy_gate(request, store.get_privacy().files_write_enabled, "file_write", "File write disabled", "File writes disabled by Privacy Shield."):
+            return denied
         try:
             payload = FileWritePayload.model_validate(await request.json())
             data = await asyncio.to_thread(write_text_file, payload.path, payload.content, home_dir=home_dir)
-            store.append_audit(
-                action="file_write",
-                outcome="allowed",
-                transport=transport,
-                e2e=e2e_used,
-                detail=Path(payload.path).name,
-            )
+            _audit(request, "file_write", "allowed", Path(payload.path).name)
             return _ok_json(data)
-        except LaptopPermissionError as exc:
-            store.append_audit(
-                action="file_write",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail=str(exc),
-            )
-            return _bad_request(str(exc), status_code=403)
-        except FileNotFoundError as exc:
-            return _bad_request(str(exc), status_code=404)
-        except (LaptopPathError, ValueError) as exc:
-            return _bad_request(str(exc), status_code=422)
+        except (LaptopPermissionError, FileNotFoundError, LaptopPathError, ValueError) as exc:
+            if isinstance(exc, LaptopPermissionError):
+                _audit(request, "file_write", "blocked", str(exc))
+            return _laptop_err(exc)
 
     async def api_laptop_upload(request: Request) -> JSONResponse:
-        transport, e2e_used = _transport_mode(request)
-        if not store.get_privacy().files_write_enabled:
-            store.append_audit(
-                action="file_upload",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail="File upload disabled by privacy policy",
-            )
-            return _bad_request("File uploads disabled by Privacy Shield.", status_code=403)
+        if denied := _privacy_gate(request, store.get_privacy().files_write_enabled, "file_upload", "File upload disabled", "File uploads disabled by Privacy Shield."):
+            return denied
         try:
             payload = FileUploadPayload.model_validate(await request.json())
             raw_bytes = b64_decode(payload.content_b64) if payload.content_b64 else b""
-            data = await asyncio.to_thread(
-                save_uploaded_file,
-                payload.dir,
-                payload.filename,
-                raw_bytes,
-                home_dir=home_dir,
-            )
-            store.append_audit(
-                action="file_upload",
-                outcome="allowed",
-                transport=transport,
-                e2e=e2e_used,
-                detail=data["name"],
-            )
+            data = await asyncio.to_thread(save_uploaded_file, payload.dir, payload.filename, raw_bytes, home_dir=home_dir)
+            _audit(request, "file_upload", "allowed", data["name"])
             return _ok_json(data, status_code=201)
         except E2EEError as exc:
             return _bad_request(f"Invalid base64 upload payload: {exc}", status_code=400)
-        except LaptopPermissionError as exc:
-            store.append_audit(
-                action="file_upload",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail=str(exc),
-            )
-            return _bad_request(str(exc), status_code=403)
-        except (LaptopPathError, ValueError) as exc:
-            return _bad_request(str(exc), status_code=422)
+        except (LaptopPermissionError, LaptopPathError, ValueError) as exc:
+            if isinstance(exc, LaptopPermissionError):
+                _audit(request, "file_upload", "blocked", str(exc))
+            return _laptop_err(exc)
 
     async def api_laptop_screenshots(request: Request) -> JSONResponse:
-        transport, e2e_used = _transport_mode(request)
-        if not store.get_privacy().files_read_enabled:
-            store.append_audit(
-                action="screenshots_list",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail="Screenshots disabled by privacy policy",
-            )
-            return _bad_request("File access disabled by Privacy Shield.", status_code=403)
+        if denied := _privacy_gate(request, store.get_privacy().files_read_enabled, "screenshots_list", "Screenshots disabled", "File access disabled by Privacy Shield."):
+            return denied
         try:
             limit = int(request.query_params.get("limit") or "40")
         except ValueError:
             limit = 40
-        data = await asyncio.to_thread(list_screenshots, home_dir=home_dir, limit=limit)
-        return _ok_json(data)
+        return _ok_json(await asyncio.to_thread(list_screenshots, home_dir=home_dir, limit=limit))
 
     async def api_laptop_clipboard_get(request: Request) -> JSONResponse:
-        transport, e2e_used = _transport_mode(request)
-        if not store.get_privacy().clipboard_enabled:
-            store.append_audit(
-                action="clipboard_read",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail="Clipboard sync disabled by privacy policy",
-            )
-            return _bad_request("Clipboard sync disabled by Privacy Shield.", status_code=403)
+        if denied := _privacy_gate(request, store.get_privacy().clipboard_enabled, "clipboard_read", "Clipboard sync disabled", "Clipboard sync disabled by Privacy Shield."):
+            return denied
         try:
             data = await asyncio.to_thread(get_clipboard_text)
-            store.append_audit(
-                action="clipboard_read",
-                outcome="allowed",
-                transport=transport,
-                e2e=e2e_used,
-                detail=f"{len(data.get('text') or '')} chars",
-            )
+            _audit(request, "clipboard_read", "allowed", f"{len(data.get('text') or '')} chars")
             return _ok_json(data)
         except RuntimeError as exc:
             return _bad_request(str(exc), status_code=422)
 
     async def api_laptop_clipboard_set(request: Request) -> JSONResponse:
-        transport, e2e_used = _transport_mode(request)
-        if not store.get_privacy().clipboard_enabled:
-            store.append_audit(
-                action="clipboard_write",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail="Clipboard sync disabled by privacy policy",
-            )
-            return _bad_request("Clipboard sync disabled by Privacy Shield.", status_code=403)
+        if denied := _privacy_gate(request, store.get_privacy().clipboard_enabled, "clipboard_write", "Clipboard sync disabled", "Clipboard sync disabled by Privacy Shield."):
+            return denied
         try:
             payload = ClipboardPayload.model_validate(await request.json())
             data = await asyncio.to_thread(set_clipboard_text, payload.text)
-            store.append_audit(
-                action="clipboard_write",
-                outcome="allowed",
-                transport=transport,
-                e2e=e2e_used,
-                detail=f"{data.get('bytes', 0)} bytes",
-            )
+            _audit(request, "clipboard_write", "allowed", f"{data.get('bytes', 0)} bytes")
             return _ok_json(data)
         except Exception as exc:
             return _bad_request(str(exc), status_code=422)
 
     async def api_laptop_mkdir(request: Request) -> JSONResponse:
-        transport, e2e_used = _transport_mode(request)
-        if not store.get_privacy().files_write_enabled:
-            store.append_audit(
-                action="mkdir",
-                outcome="blocked",
-                transport=transport,
-                e2e=e2e_used,
-                detail="File modifications disabled by privacy policy",
-            )
-            return _bad_request("File modifications disabled by Privacy Shield.", status_code=403)
+        if denied := _privacy_gate(request, store.get_privacy().files_write_enabled, "mkdir", "File modifications disabled", "File modifications disabled by Privacy Shield."):
+            return denied
         try:
             payload = PathPayload.model_validate(await request.json())
-            data = await asyncio.to_thread(create_directory, payload.path, home_dir=home_dir)
-            return _ok_json(data)
-        except LaptopPermissionError as exc:
-            return _bad_request(str(exc), status_code=403)
-        except (LaptopPathError, ValueError) as exc:
-            return _bad_request(str(exc), status_code=422)
+            return _ok_json(await asyncio.to_thread(create_directory, payload.path, home_dir=home_dir))
+        except (LaptopPermissionError, LaptopPathError, ValueError) as exc:
+            return _laptop_err(exc)
 
     async def api_laptop_terminal(request: Request) -> JSONResponse:
         try:
             payload = TerminalDirPayload.model_validate(await request.json())
-            data = await asyncio.to_thread(
-                open_terminal_in_dir,
-                payload.path,
-                session_name=payload.session,
-                home_dir=home_dir,
-            )
-            return _ok_json(data)
+            return _ok_json(await asyncio.to_thread(open_terminal_in_dir, payload.path, session_name=payload.session, home_dir=home_dir))
         except LaptopPermissionError as exc:
             return _bad_request(str(exc), status_code=403)
         except (LaptopPathError, FileNotFoundError, RuntimeError, ValueError) as exc:
@@ -1940,42 +1888,44 @@ def create_app(
             body["detail"] = data["error"]
         return JSONResponse(body, status_code=code)
 
+    async def _cipher_exec(coro: Any) -> JSONResponse:
+        try:
+            code, data = await coro
+            return _cipher_proxy_resp(code, data)
+        except CipherUnavailableError as exc:
+            return _bad_request(str(exc), status_code=503)
+
     async def api_cipher_status(request: Request) -> JSONResponse:
         return _ok_json(await bridge.status())
 
     async def api_cipher_start(request: Request) -> JSONResponse:
         try:
-            res = await asyncio.to_thread(bridge.start_local)
-            return _ok_json(res)
+            return _ok_json(await asyncio.to_thread(bridge.start_local))
         except FileNotFoundError as exc:
             return _bad_request(str(exc), status_code=404)
         except Exception as exc:
             return _bad_request(str(exc), status_code=500)
 
     async def api_cipher_stop(request: Request) -> JSONResponse:
-        res = await asyncio.to_thread(bridge.stop_local)
-        return _ok_json(res)
+        return _ok_json(await asyncio.to_thread(bridge.stop_local))
 
     async def api_cipher_chat(request: Request) -> JSONResponse:
         try:
             payload = CipherChatPayload.model_validate(await request.json())
         except Exception as exc:
             return _bad_request(f"Invalid chat payload: {exc}")
-        try:
-            code, data = await bridge.chat(payload.message, model=payload.model, provider=payload.provider)
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        _mark_mobile_memory(request, cipher_used=True)
+        return await _cipher_exec(bridge.chat(payload.message, model=payload.model, provider=payload.provider))
 
     async def api_cipher_stream(request: Request) -> Response:
         try:
             payload = CipherChatPayload.model_validate(await request.json())
         except Exception as exc:
             return _bad_request(f"Invalid stream chat payload: {exc}")
-
         st = await bridge.status()
         if not st.get("online"):
             return _bad_request(st.get("error") or f"Local CIPHER is offline at {bridge.base_url}", status_code=503)
+        _mark_mobile_memory(request, cipher_used=True)
 
         async def _event_gen():
             try:
@@ -1984,67 +1934,44 @@ def create_app(
             except CipherUnavailableError as exc:
                 yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
 
-        return StreamingResponse(
-            _event_gen(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache"},
-        )
+        return StreamingResponse(_event_gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
     async def api_cipher_providers(request: Request) -> JSONResponse:
-        try:
-            if request.method == "POST":
+        if request.method == "POST":
+            try:
                 payload = CipherProviderConfigPayload.model_validate(await request.json())
-                code, data = await bridge.set_provider_config(
+            except Exception as exc:
+                return _bad_request(f"Invalid provider payload: {exc}")
+            return await _cipher_exec(
+                bridge.set_provider_config(
                     preferred_provider=payload.preferred_provider,
                     privacy_mode=payload.privacy_mode,
                     cache_enabled=payload.cache_enabled,
                 )
-                return _cipher_proxy_resp(code, data)
-            code, data = await bridge.providers()
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
-        except Exception as exc:
-            return _bad_request(f"Invalid provider payload: {exc}")
+            )
+        return await _cipher_exec(bridge.providers())
 
     async def api_cipher_vault(request: Request) -> JSONResponse:
+        if request.method == "DELETE":
+            return await _cipher_exec(bridge.vault_clear())
         try:
-            if request.method == "DELETE":
-                code, data = await bridge.vault_clear()
-                return _cipher_proxy_resp(code, data)
-            try:
-                limit = int(request.query_params.get("limit") or "20")
-            except ValueError:
-                limit = 20
-            code, data = await bridge.vault_status(limit=limit)
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+            limit = int(request.query_params.get("limit") or "20")
+        except ValueError:
+            limit = 20
+        return await _cipher_exec(bridge.vault_status(limit=limit))
 
     async def api_cipher_reset(request: Request) -> JSONResponse:
-        try:
-            code, data = await bridge.reset_chat()
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        return await _cipher_exec(bridge.reset_chat())
 
     async def api_cipher_models(request: Request) -> JSONResponse:
-        try:
-            code, data = await bridge.llm_models()
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        return await _cipher_exec(bridge.llm_models())
 
     async def api_cipher_models_config(request: Request) -> JSONResponse:
         try:
             payload = CipherModelConfigPayload.model_validate(await request.json())
         except Exception as exc:
             return _bad_request(f"Invalid model config payload: {exc}")
-        try:
-            code, data = await bridge.set_llm_config(chat_model=payload.chat_model, critic_model=payload.critic_model)
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        return await _cipher_exec(bridge.set_llm_config(chat_model=payload.chat_model, critic_model=payload.critic_model))
 
     async def api_cipher_traps(request: Request) -> JSONResponse:
         try:
@@ -2054,60 +1981,36 @@ def create_app(
             return _bad_request(str(exc), status_code=503)
 
     async def api_cipher_trap_run(request: Request) -> JSONResponse:
-        name = request.path_params["name"]
-        try:
-            code, data = await bridge.run_trap(name)
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        return await _cipher_exec(bridge.run_trap(request.path_params["name"]))
 
     async def api_cipher_trap_close(request: Request) -> JSONResponse:
-        name = request.path_params["name"]
-        try:
-            code, data = await bridge.close_trap(name)
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        return await _cipher_exec(bridge.close_trap(request.path_params["name"]))
 
     async def api_cipher_loops_list(request: Request) -> JSONResponse:
-        try:
-            code, data = await bridge.list_loops()
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        return await _cipher_exec(bridge.list_loops())
 
     async def api_cipher_loops_start(request: Request) -> JSONResponse:
         try:
             payload = CipherLoopPayload.model_validate(await request.json())
-            ws = await asyncio.to_thread(validate_workspace, payload.workspace, True, home_dir=home_dir)
+            raw_ws = payload.workspace.strip() or store.load_config().active_project or (
+                await asyncio.to_thread(discover_default_workspace, home_dir)
+            ) or ""
+            ws = await asyncio.to_thread(validate_workspace, raw_ws, True, home_dir=home_dir)
         except WorkspaceGuardError as exc:
             return _bad_request(str(exc), status_code=422)
         except Exception as exc:
             return _bad_request(str(exc))
 
+        _mark_mobile_memory(request)
         fwd = payload.model_dump()
         fwd["workspace"] = ws.path
-        try:
-            code, data = await bridge.start_loop(fwd)
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        return await _cipher_exec(bridge.start_loop(fwd))
 
     async def api_cipher_loop_get(request: Request) -> JSONResponse:
-        loop_id = request.path_params["loop_id"]
-        try:
-            code, data = await bridge.get_loop(loop_id)
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        return await _cipher_exec(bridge.get_loop(request.path_params["loop_id"]))
 
     async def api_cipher_loop_cancel(request: Request) -> JSONResponse:
-        loop_id = request.path_params["loop_id"]
-        try:
-            code, data = await bridge.cancel_loop(loop_id)
-            return _cipher_proxy_resp(code, data)
-        except CipherUnavailableError as exc:
-            return _bad_request(str(exc), status_code=503)
+        return await _cipher_exec(bridge.cancel_loop(request.path_params["loop_id"]))
 
     class SecurityAndAuthMiddleware(BaseHTTPMiddleware):
         _PUBLIC = {
@@ -2206,6 +2109,7 @@ def create_app(
         Route("/api/v1/auth/logout", api_auth_logout, methods=["POST"]),
         Route("/api/v1/e2e/rpc", api_e2e_rpc, methods=["POST"]),
         Route("/api/v1/overview", api_overview),
+        Route("/api/v1/session/clear-mobile-memory", api_session_clear_mobile_memory, methods=["POST"]),
         Route("/api/v1/projects", api_projects_list),
         Route("/api/v1/projects", api_projects_add, methods=["POST"]),
         Route("/api/v1/projects", api_projects_delete, methods=["DELETE"]),
@@ -2287,6 +2191,12 @@ def create_app(
     app.state.inhibit = InhibitHandle()
     app.state.agy_jobs = {}
     app.state.agy_tasks = set()
+    app.state.mobile_mem = {
+        "dirty": False,
+        "agy_job_ids": set(),
+        "agy_conv_ids": set(),
+        "used_cipher_chat": False,
+    }
     app.state.cipher = bridge
     app.state.relay_client = RelayTunnelClient(app, store)
     return app

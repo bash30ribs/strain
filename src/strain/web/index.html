@@ -161,12 +161,13 @@
               <h2>Quick Ask Jarvis</h2>
               <span class="pill cobalt">On-Device AI</span>
             </div>
-            <form id="home-jarvis-form" class="inline-row" novalidate>
+            <form id="home-jarvis-form" class="inline-row" autocomplete="off" novalidate>
               <div class="field flex-grow">
                 <label for="home-jarvis-input">Type a command or question</label>
                 <div class="inline-row">
-                  <input id="home-jarvis-input" type="text" required data-error="home-jarvis-error" placeholder="close firefox · volume 40 · or ask anything">
-                  <button type="submit" class="btn primary">Run</button>
+                  <input id="home-jarvis-input" type="text" autocomplete="off" required data-error="home-jarvis-error" placeholder="volume 40 · ask anything · or send to Antigravity">
+                  <button type="submit" class="btn primary">Ask CIPHER</button>
+                  <button type="button" id="home-agy-btn" class="btn secondary">Ask Antigravity</button>
                 </div>
                 <div id="home-jarvis-error" class="error-msg">
                   <span role="img" aria-label="Error">!</span> Enter a command or question.
@@ -273,16 +274,18 @@
             <button type="button" id="cipher-start-btn" class="btn primary">Start CIPHER</button>
             <button type="button" id="cipher-stop-btn" class="btn secondary">Stop Child</button>
             <button type="button" id="cipher-reset-btn" class="btn secondary">Clear Chat</button>
+            <button type="button" id="clear-phone-memory-btn" class="btn secondary">Clear Phone Memory</button>
           </div>
 
-          <div id="cipher-chat-log" class="terminal-wrap chat-log" role="log" aria-label="CIPHER conversation" tabindex="0">Ask CIPHER anything or issue a system command.</div>
+          <div id="cipher-chat-log" class="terminal-wrap chat-log" role="log" aria-label="CIPHER and Antigravity conversation" tabindex="0">Ask CIPHER or send a direct command to Antigravity.</div>
 
-          <form id="cipher-chat-form" class="inline-row" novalidate>
+          <form id="cipher-chat-form" class="inline-row" autocomplete="off" novalidate>
             <div class="field flex-grow">
-              <label for="cipher-chat-input">Message CIPHER</label>
+              <label for="cipher-chat-input">Message CIPHER or Command Antigravity</label>
               <div class="inline-row">
-                <input id="cipher-chat-input" type="text" required data-error="cipher-chat-error" placeholder="answer this: explain this error · or · open github">
-                <button type="submit" class="btn primary">Send</button>
+                <input id="cipher-chat-input" type="text" autocomplete="off" required data-error="cipher-chat-error" placeholder="ask CIPHER · open app · or click Antigravity">
+                <button type="submit" class="btn primary">Send CIPHER</button>
+                <button type="button" id="cipher-agy-btn" class="btn secondary">Antigravity</button>
               </div>
               <div id="cipher-chat-error" class="error-msg">
                 <span role="img" aria-label="Error">!</span> Enter a message.
@@ -364,7 +367,7 @@
             <span class="pill cobalt" id="cipher-loop-pill">Idle</span>
           </div>
 
-          <form id="cipher-loop-form" class="stack-form" novalidate>
+          <form id="cipher-loop-form" class="stack-form" autocomplete="off" novalidate>
             <div class="field">
               <label for="cipher-loop-workspace">Project Folder (Git Repo)</label>
               <span id="cipher-loop-ws-hint" class="hint">Auto-filled from your active project or enter any Git repo path.</span>
@@ -425,7 +428,7 @@
       </div>
 
       <!-- Developer Terminal, Project Launcher & Git Diff neatly grouped below -->
-      <details class="card mt-md">
+      <details id="dev-console-details" class="card mt-md">
         <summary><strong>Developer Console: Projects, tmux Stream &amp; Git Review</strong></summary>
         <div class="grid-two mt-md">
           <section class="stack-gap">
@@ -465,6 +468,7 @@
                   <label for="launch-mode">Agent Mode</label>
                   <select id="launch-mode" name="mode">
                     <option value="accept-edits">accept-edits</option>
+                    <option value="auto">auto</option>
                     <option value="plan">plan</option>
                   </select>
                 </div>
@@ -479,7 +483,7 @@
               </div>
               <div class="field">
                 <label for="launch-prompt">Initial Agent Prompt (Optional)</label>
-                <textarea id="launch-prompt" name="prompt" rows="2" placeholder="Optional prompt for Antigravity in tmux..."></textarea>
+                <textarea id="launch-prompt" name="prompt" rows="2" autocomplete="off" placeholder="Optional prompt for Antigravity in tmux..."></textarea>
               </div>
               <div class="action-row">
                 <button type="submit" class="btn primary">Launch Agent Session</button>
@@ -532,10 +536,10 @@
               <pre id="git-diff-pre" class="terminal-pre">No diff loaded.</pre>
             </div>
 
-            <form id="agy-job-form" class="stack-form" novalidate>
+            <form id="agy-job-form" class="stack-form" autocomplete="off" novalidate>
               <div class="field">
                 <label for="agy-job-prompt">One-Shot Headless `agy -p` Prompt</label>
-                <textarea id="agy-job-prompt" rows="2" required data-error="agy-job-error" placeholder="Run focused code edit inside selected Git repo..."></textarea>
+                <textarea id="agy-job-prompt" rows="2" autocomplete="off" required data-error="agy-job-error" placeholder="Run focused code edit inside selected Git repo..."></textarea>
                 <div id="agy-job-error" class="error-msg">
                   <span role="img" aria-label="Error">!</span> Enter an agent prompt.
                 </div>

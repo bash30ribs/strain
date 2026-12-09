@@ -107,3 +107,6 @@ cd "/home/ribs/For Ide/Strain"
 ```
 
 See [USER_GUIDE.md](./USER_GUIDE.md) for full commercial overview, vacation remote workflow, API reference, security boundaries, and troubleshooting, and [CHANGELOG.md](./CHANGELOG.md) for the chronological work log.
+
+
+Created with the purpose of making the life of engineer easy and make the world easy to live on

@@ -205,6 +205,11 @@ def test_strain_pwa_assets_csp_and_no_inline_styles() -> None:
     assert 'id="cipher-provider-select"' in html
     assert 'id="cipher-privacy-select"' in html
     assert 'id="cipher-vault-list"' in html
+    assert 'id="home-agy-btn"' in html
+    assert 'id="cipher-agy-btn"' in html
+    assert 'id="clear-phone-memory-btn"' in html
+    assert 'id="dev-console-details"' in html
+    assert 'autocomplete="off"' in html
     assert "strain-pwa-v2-3-0" in sw
     assert "/static/app.js?v=2.3.0" in html
 
@@ -756,6 +761,129 @@ def test_cipher_providers_vault_and_streaming_routes(tmp_path: Path) -> None:
             assert "text/event-stream" in s_res.headers.get("content-type", "")
             assert "Hello Strain!" in s_res.text
             assert '"delta": "Hello "' in s_res.text
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_mobile_antigravity_command_and_ide_handoff_memory_wipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import strain.server as server_mod
+    import strain.sessions as sessions_mod
+
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = home / "proj"
+    _init_git_repo(repo)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_agy = bin_dir / "agy"
+    clean_log = tmp_path / "cleaned.txt"
+    fake_agy.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["conversations", "clean"]:
+    with open({str(clean_log)!r}, "a", encoding="utf-8") as fh:
+        fh.write(" ".join(args) + "\\n")
+    sys.exit(0)
+if "--version" in args:
+    print("agy 1.0.0-test")
+    sys.exit(0)
+if "--help" in args:
+    print("Usage: agy --mode (accept-edits, auto, plan) --sandbox")
+    sys.exit(0)
+print(json.dumps({{"event": "init", "conversation_id": "conv-mobile-123", "init": {{"permission_mode": "accept-edits"}}}}))
+print(json.dumps({{"event": "step_update", "step_update": {{"text_delta": "Hello from "}}}}))
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-mobile-123", "status": "SUCCESS", "response": "Hello from Antigravity"}}}}))
+""",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+
+    reset_calls: list[str] = []
+
+    class _ResetHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            raw = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length)
+            if self.path == "/reset":
+                reset_calls.append("reset")
+                raw = json.dumps({"status": "reset"}).encode("utf-8")
+            else:
+                raw = json.dumps({"reply": "cipher ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _ResetHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        store = StateStore(state_dir=tmp_path / "state")
+        tok = store.get_or_create_token()
+        store.add_project(str(repo), activate=True)
+        bridge = CipherBridge(base_url=f"http://127.0.0.1:{port}", cipher_dir=tmp_path / "missing")
+        app = create_app(state_store=store, home_dir=home, cipher_bridge=bridge)
+
+        with TestClient(app) as client:
+            assert client.post("/api/v1/auth/login", json={"token": tok}).status_code == 200
+            mob_hdr = {"X-Strain-Client": "mobile"}
+
+            # Mobile runs Antigravity without passing workspace explicitly -> auto-resolves active project
+            run_res = client.post("/api/v1/agy/run", json={"prompt": "check repo"}, headers=mob_hdr)
+            assert run_res.status_code == 200
+            job_id = run_res.json()["job_id"]
+            assert Path(run_res.json()["workspace"]) == repo.resolve()
+
+            job = {}
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                job = client.get(f"/api/v1/agy/jobs/{job_id}").json()
+                if job["status"] != "running":
+                    break
+                time.sleep(0.05)
+            assert job["status"] == "completed"
+            assert job["reply"] == "Hello from Antigravity"
+            assert job["conversation_id"] == "conv-mobile-123"
+
+            assert client.post("/api/v1/cipher/chat", json={"message": "hi"}, headers=mob_hdr).status_code == 200
+
+            # Now desktop/IDE opens Strain -> previous mobile memory is automatically deleted
+            ov = client.get("/api/v1/overview", headers={"X-Strain-Client": "desktop"})
+            assert ov.status_code == 200
+            assert ov.json()["mobile_memory_cleared"] is True
+            assert client.get(f"/api/v1/agy/jobs/{job_id}").status_code == 404
+            assert "conv-mobile-123" in clean_log.read_text(encoding="utf-8")
+            assert reset_calls == ["reset"]
+
+            # Second desktop load should be a clean no-op
+            ov2 = client.get("/api/v1/overview", headers={"X-Strain-Client": "desktop"}).json()
+            assert ov2["mobile_memory_cleared"] is False
+
+            # Explicit manual wipe works too
+            clr = client.post("/api/v1/session/clear-mobile-memory")
+            assert clr.status_code == 200
+            assert clr.json()["cleared"] is True
     finally:
         srv.shutdown()
         srv.server_close()

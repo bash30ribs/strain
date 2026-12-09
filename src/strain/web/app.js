@@ -1,4 +1,5 @@
 const BASE_PREFIX = (location.pathname.match(/^(\/d\/[^/]+)/)?.[1]) || '';
+const $ = (id) => document.getElementById(id);
 const E2EE_SALT_BYTES = new TextEncoder().encode('strain-e2e-salt-v1');
 const E2EE_INFO_BYTES = new TextEncoder().encode('strain-e2e-aesgcm-v1');
 const E2EE_AAD_STR = 'strain-e2e-v1';
@@ -159,7 +160,7 @@ async function e2eDecryptEnvelope(key, envelope) {
 }
 
 function updateTransportBadge() {
-  const pill = document.getElementById('transport-pill');
+  const pill = $('transport-pill');
   if (!pill) return;
   pill.classList.remove('ok', 'warn');
   if (state.e2eKey && state.fromRelay) {
@@ -223,16 +224,16 @@ function announce(msg) {
       return;
     } catch {}
   }
-  const region = document.getElementById('aria-announcer');
+  const region = $('aria-announcer');
   if (region) region.textContent = msg;
 }
 
 function showToast(message) {
-  if (document.getElementById('auth-dialog')?.open) {
+  if ($('auth-dialog')?.open) {
     return;
   }
   const openDlg = document.querySelector('dialog[open]');
-  const region = openDlg || document.getElementById('toast-region');
+  const region = openDlg || $('toast-region');
   for (const prev of document.querySelectorAll('.toast')) {
     prev.remove();
   }
@@ -320,10 +321,35 @@ async function copyText(text) {
   if (!ok) throw new Error('Clipboard copy unavailable on this origin.');
 }
 
+function isMobileClient() {
+  return (
+    (window.matchMedia?.('(pointer: coarse)')?.matches && window.innerWidth <= 920) ||
+    /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '')
+  );
+}
+
+function clientHeaders(extra = {}) {
+  return {
+    'Content-Type': 'application/json',
+    'X-Strain-Client': isMobileClient() ? 'mobile' : 'desktop',
+    ...extra,
+  };
+}
+
+async function handleUnauthorized(suppressAuthModal = false) {
+  state.e2eKey = null;
+  await savePersistedE2EKey(null);
+  state.authenticated = false;
+  updateTransportBadge();
+  updateAuthButton();
+  if (!suppressAuthModal) openAuthDialog();
+  throw new Error('Authentication required');
+}
+
 async function rawApiRequest(url, opts = {}) {
   const { timeoutMs = 15000, suppressAuthModal = false, ...rest } = opts;
   const method = String(rest.method || 'GET').toUpperCase();
-  const headers = { 'Content-Type': 'application/json', ...(rest.headers || {}) };
+  const headers = clientHeaders(rest.headers || {});
 
   if (state.e2eKey) {
     const qIdx = url.indexOf('?');
@@ -343,22 +369,10 @@ async function rawApiRequest(url, opts = {}) {
     const env = await e2eEncryptEnvelope(state.e2eKey, innerReq);
     const outerRes = await fetchWithTimeout(
       withBase('/api/v1/e2e/rpc'),
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(env),
-      },
+      { method: 'POST', headers: clientHeaders(), body: JSON.stringify(env) },
       timeoutMs
     );
-    if (outerRes.status === 401) {
-      state.e2eKey = null;
-      await savePersistedE2EKey(null);
-      state.authenticated = false;
-      updateTransportBadge();
-      updateAuthButton();
-      if (!suppressAuthModal) openAuthDialog();
-      throw new Error('Authentication required');
-    }
+    if (outerRes.status === 401) await handleUnauthorized(suppressAuthModal);
     const respEnv = await outerRes.json().catch(() => null);
     if (!outerRes.ok) {
       throw new Error(respEnv?.detail || `E2EE request failed (${outerRes.status})`);
@@ -372,26 +386,11 @@ async function rawApiRequest(url, opts = {}) {
         hdrMap.set(String(pair[0]).toLowerCase(), String(pair[1]));
       }
     }
-    if (status === 401) {
-      state.e2eKey = null;
-      await savePersistedE2EKey(null);
-      state.authenticated = false;
-      updateTransportBadge();
-      updateAuthButton();
-      if (!suppressAuthModal) openAuthDialog();
-      throw new Error('Authentication required');
-    }
+    if (status === 401) await handleUnauthorized(suppressAuthModal);
     return { ok: status >= 200 && status < 300, status, bytes: rawBytes, headers: hdrMap };
   }
 
-  const res = await fetchWithTimeout(
-    withBase(url),
-    {
-      headers,
-      ...rest,
-    },
-    timeoutMs
-  );
+  const res = await fetchWithTimeout(withBase(url), { headers, ...rest }, timeoutMs);
   if (res.status === 401) {
     state.authenticated = false;
     updateAuthButton();
@@ -519,7 +518,7 @@ function initDialogSupport() {
       const rv = dialog.returnValue;
       dialog.returnValue = '';
       if (dialog.id === 'auth-dialog' && rv !== 'authenticated') {
-        document.getElementById('auth-error').textContent = '';
+        $('auth-error').textContent = '';
       }
     });
   }
@@ -541,8 +540,8 @@ function initDialogSupport() {
 }
 
 function isDevConsoleVisible() {
-  const cipherPanel = document.getElementById('panel-cipher');
-  const devDetails = cipherPanel?.querySelector(':scope > details');
+  const cipherPanel = $('panel-cipher');
+  const devDetails = $('dev-console-details');
   return Boolean(cipherPanel && !cipherPanel.hidden && devDetails?.open);
 }
 
@@ -560,7 +559,7 @@ function selectTab(tab, moveFocus = false) {
   try { tab.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch {}
 
   stopCameraPeek();
-  const camDlg = document.getElementById('camera-dialog');
+  const camDlg = $('camera-dialog');
   if (camDlg?.open) camDlg.close('switch-tab');
   if (targetId !== 'panel-cipher') {
     closeTmuxSocket();
@@ -578,7 +577,7 @@ function selectTab(tab, moveFocus = false) {
   } else if (targetId === 'panel-cipher') {
     loadCipherPanel();
     loadGitDiff();
-    const sess = document.getElementById('session-select')?.value;
+    const sess = $('session-select')?.value;
     if (sess && isDevConsoleVisible()) connectTmuxSocket(sess);
   } else if (targetId === 'panel-system') {
     loadMobileAndWg();
@@ -609,21 +608,21 @@ for (const tab of tabs) {
 }
 
 function openAuthDialog() {
-  const dlg = document.getElementById('auth-dialog');
-  document.getElementById('auth-error').textContent = '';
+  const dlg = $('auth-dialog');
+  $('auth-error').textContent = '';
   if (!dlg.open) dlg.showModal();
 }
 
 function updateAuthButton() {
-  const btn = document.getElementById('auth-btn');
+  const btn = $('auth-btn');
   btn.textContent = state.authenticated ? 'Sign Out' : 'Unlock';
   btn.classList.toggle('primary', !state.authenticated);
   btn.classList.toggle('secondary', state.authenticated);
 }
 
 function confirmAction(message) {
-  const dlg = document.getElementById('confirm-dialog');
-  document.getElementById('confirm-message').textContent = message;
+  const dlg = $('confirm-dialog');
+  $('confirm-message').textContent = message;
   return new Promise((resolve) => {
     const onClose = () => {
       const accepted = dlg.returnValue === 'confirm';
@@ -637,27 +636,27 @@ function confirmAction(message) {
 }
 
 function openArtifactModal(title, meta, text, qrSvg = null) {
-  document.getElementById('artifact-title').textContent = title;
-  document.getElementById('artifact-meta').textContent = meta;
-  document.getElementById('artifact-pre').textContent = text;
-  const qrWrap = document.getElementById('artifact-qr-wrap');
-  const qrImg = document.getElementById('artifact-qr-img');
+  $('artifact-title').textContent = title;
+  $('artifact-meta').textContent = meta;
+  $('artifact-pre').textContent = text;
+  const qrWrap = $('artifact-qr-wrap');
+  const qrImg = $('artifact-qr-img');
   qrWrap.hidden = !setQrImage(qrImg, qrSvg);
-  document.getElementById('artifact-dialog').showModal();
+  $('artifact-dialog').showModal();
 }
 
 async function loadMeta() {
   try {
     const meta = await fetchWithTimeout(withBase('/api/v1/meta'), {}, 6000).then((r) => r.json());
-    document.getElementById('api-version-pill').textContent = `API v${meta.api_version}`;
-    document.getElementById('tls-pill').textContent = meta.tls_enabled ? 'HTTPS' : 'HTTP';
+    $('api-version-pill').textContent = `API v${meta.api_version}`;
+    $('tls-pill').textContent = meta.tls_enabled ? 'HTTPS' : 'HTTP';
   } catch {}
 }
 
 function setAudioVitals(vol, muted) {
   const label = muted ? 'Muted' : (vol === null || vol === undefined ? '—' : `${vol}%`);
-  document.getElementById('vital-vol').textContent = label;
-  document.getElementById('meter-vol').value = muted || vol == null ? 0 : Math.min(100, Math.max(0, vol));
+  $('vital-vol').textContent = label;
+  $('meter-vol').value = muted || vol == null ? 0 : Math.min(100, Math.max(0, vol));
 }
 
 function renderOverview(data) {
@@ -665,87 +664,98 @@ function renderOverview(data) {
   const h = data.host;
   const m = data.metrics || {};
   const lanIp = h.network.lan_ips[0] || 'localhost';
-  document.getElementById('host-subtitle').textContent = `${h.hostname} · ${lanIp}`;
+  $('host-subtitle').textContent = `${h.hostname} · ${lanIp}`;
 
   const cpuVal = Math.round(m.cpu_percent || 0);
   const ramVal = Math.round(m.memory_percent || 0);
   const diskVal = Math.round(m.disk_percent || 0);
   const gpu = m.gpu || {};
-  document.getElementById('vital-cpu').textContent = `${cpuVal}%`;
-  document.getElementById('vital-cpu-sub').textContent = m.cpu_cores ? `${m.cpu_cores} cores · tap to inspect` : 'Tap for top CPU apps';
-  document.getElementById('meter-cpu').value = Math.min(100, Math.max(0, cpuVal));
+  $('vital-cpu').textContent = `${cpuVal}%`;
+  $('vital-cpu-sub').textContent = m.cpu_cores ? `${m.cpu_cores} cores · tap to inspect` : 'Tap for top CPU apps';
+  $('meter-cpu').value = Math.min(100, Math.max(0, cpuVal));
 
-  document.getElementById('vital-ram').textContent = `${m.memory_used_gb ?? '?'}/${m.memory_total_gb ?? '?'} GB`;
-  document.getElementById('vital-ram-sub').textContent = `${ramVal}% used · tap to inspect`;
-  document.getElementById('meter-ram').value = Math.min(100, Math.max(0, ramVal));
+  $('vital-ram').textContent = `${m.memory_used_gb ?? '?'}/${m.memory_total_gb ?? '?'} GB`;
+  $('vital-ram-sub').textContent = `${ramVal}% used · tap to inspect`;
+  $('meter-ram').value = Math.min(100, Math.max(0, ramVal));
 
   if (gpu.available) {
     const gpuUtil = gpu.utilization_percent !== null && gpu.utilization_percent !== undefined ? Math.round(gpu.utilization_percent) : 0;
-    document.getElementById('vital-gpu').textContent = gpu.utilization_percent !== null && gpu.utilization_percent !== undefined ? `${gpuUtil}%` : 'Active';
+    $('vital-gpu').textContent = gpu.utilization_percent !== null && gpu.utilization_percent !== undefined ? `${gpuUtil}%` : 'Active';
     const vramText = gpu.memory_used_mb !== null && gpu.memory_total_mb ? `${gpu.memory_used_mb}/${gpu.memory_total_mb} MiB` : (gpu.name || 'GPU ready');
-    document.getElementById('vital-gpu-sub').textContent = vramText;
-    document.getElementById('meter-gpu').value = Math.min(100, Math.max(0, gpuUtil));
+    $('vital-gpu-sub').textContent = vramText;
+    $('meter-gpu').value = Math.min(100, Math.max(0, gpuUtil));
   } else {
-    document.getElementById('vital-gpu').textContent = gpu.name ? 'Ready' : 'N/A';
-    document.getElementById('vital-gpu-sub').textContent = gpu.name || 'Tap for GPU details';
-    document.getElementById('meter-gpu').value = 0;
+    $('vital-gpu').textContent = gpu.name ? 'Ready' : 'N/A';
+    $('vital-gpu-sub').textContent = gpu.name || 'Tap for GPU details';
+    $('meter-gpu').value = 0;
   }
 
-  document.getElementById('vital-disk').textContent = `${diskVal}%`;
-  document.getElementById('vital-disk-sub').textContent =
+  $('vital-disk').textContent = `${diskVal}%`;
+  $('vital-disk-sub').textContent =
     m.disk_used_gb !== undefined && m.disk_total_gb !== undefined
       ? `${m.disk_used_gb}/${m.disk_total_gb} GB · tap for folders`
       : 'Tap for top folders';
-  document.getElementById('meter-disk').value = Math.min(100, Math.max(0, diskVal));
+  $('meter-disk').value = Math.min(100, Math.max(0, diskVal));
 
   if (m.battery_percent !== null && m.battery_percent !== undefined) {
-    document.getElementById('vital-bat').textContent = `${m.battery_percent}%${m.battery_plugged ? ' AC' : ''}`;
-    document.getElementById('vital-bat-sub').textContent = m.battery_plugged ? 'Charging / AC plugged' : 'Discharging on battery';
-    document.getElementById('meter-bat').value = Math.min(100, Math.max(0, m.battery_percent));
+    $('vital-bat').textContent = `${m.battery_percent}%${m.battery_plugged ? ' AC' : ''}`;
+    $('vital-bat-sub').textContent = m.battery_plugged ? 'Charging / AC plugged' : 'Discharging on battery';
+    $('meter-bat').value = Math.min(100, Math.max(0, m.battery_percent));
   } else {
-    document.getElementById('vital-bat').textContent = 'AC Power';
-    document.getElementById('vital-bat-sub').textContent = 'Desktop / no battery sensor';
-    document.getElementById('meter-bat').value = 100;
+    $('vital-bat').textContent = 'AC Power';
+    $('vital-bat-sub').textContent = 'Desktop / no battery sensor';
+    $('meter-bat').value = 100;
   }
   setAudioVitals(m.volume_percent, m.muted);
-  document.getElementById('vital-vol-sub').textContent = m.muted ? 'Muted · tap to check' : 'PipeWire / Pulse audio';
+  $('vital-vol-sub').textContent = m.muted ? 'Muted · tap to check' : 'PipeWire / Pulse audio';
 
-  const inhibitBtn = document.getElementById('inhibit-btn');
+  const inhibitBtn = $('inhibit-btn');
   inhibitBtn.setAttribute('aria-checked', data.inhibit.active ? 'true' : 'false');
-  document.getElementById('inhibit-label').textContent = data.inhibit.active ? 'Awake: On' : 'Awake: Off';
+  $('inhibit-label').textContent = data.inhibit.active ? 'Awake: On' : 'Awake: Off';
 
-  document.getElementById('kv-os').textContent = `${h.os_name} (${h.kernel})`;
-  document.getElementById('kv-wg').textContent = h.wireguard.tools_installed
+  $('kv-os').textContent = `${h.os_name} (${h.kernel})`;
+  $('kv-wg').textContent = h.wireguard.tools_installed
     ? `${h.wireguard.service_active} (${h.wireguard.wg_ips.join(', ') || 'no active iface'})`
     : 'wireguard-tools not installed';
-  document.getElementById('kv-lan').textContent = h.network.lan_ips.join(', ') || 'none';
-  document.getElementById('kv-sec').textContent = `nftables=${h.network.firewall_active ? 'active' : 'off'} · ssh=${h.ssh.service_active}`;
-  document.getElementById('kv-adb').textContent = h.adb.devices.length
+  $('kv-lan').textContent = h.network.lan_ips.join(', ') || 'none';
+  $('kv-sec').textContent = `nftables=${h.network.firewall_active ? 'active' : 'off'} · ssh=${h.ssh.service_active}`;
+  $('kv-adb').textContent = h.adb.devices.length
     ? h.adb.devices.map((d) => `${d.serial} (${d.state})`).join(', ')
     : (h.adb.installed ? 'ready (plug USB)' : 'adb not installed');
-  document.getElementById('kv-agy').textContent = h.agy.installed
+  $('kv-agy').textContent = h.agy.installed
     ? `${h.agy.version || 'installed'} (sandbox=${h.agy.supports_sandbox})`
     : 'not installed';
 
-  const wsSelect = document.getElementById('active-workspace');
+  const wsSelect = $('active-workspace');
   wsSelect.replaceChildren();
-  if (!data.projects.length) {
+  const availProjects = data.projects?.length
+    ? data.projects
+    : (data.suggested_workspace ? [data.suggested_workspace] : []);
+  if (!availProjects.length) {
     wsSelect.appendChild(el('option', { value: '', text: 'Register a Git repository above...' }));
   } else {
-    for (const p of data.projects) {
-      const opt = el('option', { value: p, text: p });
-      if (p === data.active_project) opt.selected = true;
+    for (const p of availProjects) {
+      const label = data.projects?.length ? p : `${p} (auto)`;
+      const opt = el('option', { value: p, text: label });
+      if (p === (data.active_project || data.suggested_workspace)) opt.selected = true;
       wsSelect.appendChild(opt);
     }
   }
+  if (data.mobile_memory_cleared) {
+    clearTransientInputs();
+    $('home-jarvis-reply').textContent = 'Ready — cleared previous phone session memory.';
+    $('cipher-chat-log').textContent = 'Cleared previous phone memory.';
+    $('agy-job-output').textContent = 'No headless task run yet.';
+    showToast('Cleared previous phone session memory on IDE return.');
+  }
 
-  const sessSelect = document.getElementById('session-select');
+  const sessSelect = $('session-select');
   const prev = sessSelect.value;
   sessSelect.replaceChildren();
   if (!data.tmux_sessions.length) {
     sessSelect.appendChild(el('option', { value: '', text: 'No active tmux sessions' }));
     closeTmuxSocket();
-    document.getElementById('tmux-output').textContent = 'No tmux session active.';
+    $('tmux-output').textContent = 'No tmux session active.';
   } else {
     for (const s of data.tmux_sessions) {
       const opt = el('option', { value: s.name, text: `${s.name} (${s.current_command || 'shell'})` });
@@ -762,14 +772,14 @@ function renderOverview(data) {
 }
 
 async function loadHomeApps() {
-  const list = document.getElementById('home-apps-list');
+  const list = $('home-apps-list');
   try {
     const [appsRes, cipherRes] = await Promise.all([
       api('/api/v1/laptop/apps'),
       api('/api/v1/cipher/status').catch(() => ({ online: false })),
     ]);
 
-    const badge = document.getElementById('cipher-badge-home');
+    const badge = $('cipher-badge-home');
     badge.textContent = cipherRes.online ? `CIPHER ON` : 'CIPHER OFF';
     badge.classList.toggle('teal', Boolean(cipherRes.online));
 
@@ -895,13 +905,34 @@ async function refreshAll() {
   }
 }
 
-function clearSensitiveDomState() {
+function clearTransientInputs() {
+  for (const id of [
+    'home-jarvis-input',
+    'cipher-chat-input',
+    'agy-job-prompt',
+    'launch-prompt',
+    'cipher-loop-goal',
+    'cipher-loop-script',
+    'tmux-input',
+    'laptop-launch-target',
+  ]) {
+    const node = $(id);
+    if (node) node.value = '';
+  }
+}
+
+function stopAllTimers() {
   stopCameraPeek();
-  closeTmuxSocket();
   clearInterval(state.jobTimer);
   state.jobTimer = null;
   clearInterval(state.cipherLoopTimer);
   state.cipherLoopTimer = null;
+}
+
+function clearSensitiveDomState() {
+  stopAllTimers();
+  closeTmuxSocket();
+  clearTransientInputs();
   state.overview = null;
   state.laptopPath = null;
   state.laptopParent = null;
@@ -912,40 +943,40 @@ function clearSensitiveDomState() {
   state.mediaUrls.clear();
   state.lastCameraBlob = null;
   for (const id of ['pair-qr-img', 'artifact-qr-img', 'media-dialog-img', 'camera-preview-img']) {
-    const img = document.getElementById(id);
+    const img = $(id);
     if (img) {
       img.hidden = true;
       img.removeAttribute('src');
       delete img.dataset.blobUrl;
     }
   }
-  document.getElementById('pair-qr-fallback').hidden = false;
-  document.getElementById('pair-qr-fallback').textContent = 'Unlock to generate pairing QR code.';
-  document.getElementById('pair-url-preview').textContent = '—';
-  document.getElementById('relay-remote-url').textContent = '—';
-  document.getElementById('clipboard-preview').textContent = '';
-  document.getElementById('home-apps-list').replaceChildren();
-  document.getElementById('wg-peers-list').replaceChildren();
-  document.getElementById('provision-list').replaceChildren();
-  document.getElementById('wol-targets-list').replaceChildren();
-  document.getElementById('git-files-list').replaceChildren();
-  document.getElementById('git-diff-pre').textContent = 'Sign in to inspect git diff.';
-  document.getElementById('tmux-output').textContent = 'Sign in to view tmux stream.';
-  document.getElementById('agy-job-output').textContent = 'No task executed yet.';
-  document.getElementById('laptop-fs-list').replaceChildren();
-  document.getElementById('laptop-shots-grid').replaceChildren();
-  document.getElementById('laptop-breadcrumbs').replaceChildren();
-  document.getElementById('laptop-proc-list').replaceChildren();
-  document.getElementById('laptop-svc-list').replaceChildren();
-  document.getElementById('privacy-checks-list').replaceChildren();
-  document.getElementById('privacy-audit-list').replaceChildren();
-  document.getElementById('feedback-list').replaceChildren();
-  document.getElementById('cipher-chat-log').textContent = 'Sign in to talk to local CIPHER.';
-  document.getElementById('cipher-traps-list').replaceChildren();
-  document.getElementById('cipher-loops-list').replaceChildren();
-  document.getElementById('cipher-vault-list').replaceChildren();
-  document.getElementById('cipher-vault-summary').textContent = 'Sign in to inspect vault.';
-  document.getElementById('cipher-provider-note').textContent = 'Sign in to configure AI providers.';
+  $('pair-qr-fallback').hidden = false;
+  $('pair-qr-fallback').textContent = 'Unlock to generate pairing QR code.';
+  $('pair-url-preview').textContent = '—';
+  $('relay-remote-url').textContent = '—';
+  $('clipboard-preview').textContent = '';
+  $('home-apps-list').replaceChildren();
+  $('wg-peers-list').replaceChildren();
+  $('provision-list').replaceChildren();
+  $('wol-targets-list').replaceChildren();
+  $('git-files-list').replaceChildren();
+  $('git-diff-pre').textContent = 'Sign in to inspect git diff.';
+  $('tmux-output').textContent = 'Sign in to view tmux stream.';
+  $('agy-job-output').textContent = 'No task executed yet.';
+  $('laptop-fs-list').replaceChildren();
+  $('laptop-shots-grid').replaceChildren();
+  $('laptop-breadcrumbs').replaceChildren();
+  $('laptop-proc-list').replaceChildren();
+  $('laptop-svc-list').replaceChildren();
+  $('privacy-checks-list').replaceChildren();
+  $('privacy-audit-list').replaceChildren();
+  $('feedback-list').replaceChildren();
+  $('cipher-chat-log').textContent = 'Sign in to talk to local CIPHER.';
+  $('cipher-traps-list').replaceChildren();
+  $('cipher-loops-list').replaceChildren();
+  $('cipher-vault-list').replaceChildren();
+  $('cipher-vault-summary').textContent = 'Sign in to inspect vault.';
+  $('cipher-provider-note').textContent = 'Sign in to configure AI providers.';
   closeVitalsInspector();
 }
 
@@ -956,7 +987,7 @@ function closeTmuxSocket() {
     state.tmuxSocket.close();
     state.tmuxSocket = null;
   }
-  document.getElementById('ws-status-badge').textContent = 'Disconnected';
+  $('ws-status-badge').textContent = 'Disconnected';
 }
 
 async function sendTmuxWsPayload(obj) {
@@ -981,7 +1012,7 @@ function connectTmuxSocket(sessionName) {
   const ws = new WebSocket(`${proto}://${location.host}${BASE_PREFIX}/ws/v1/tmux/${encodeURIComponent(sessionName)}`);
   ws.datasetSession = sessionName;
   state.tmuxSocket = ws;
-  const badge = document.getElementById('ws-status-badge');
+  const badge = $('ws-status-badge');
   badge.textContent = 'Connecting';
 
   ws.addEventListener('open', async () => {
@@ -1005,7 +1036,7 @@ function connectTmuxSocket(sessionName) {
         frame = await e2eDecryptEnvelope(state.e2eKey, frame);
       }
       if (frame.type === 'pane') {
-        document.getElementById('tmux-output').textContent = frame.output || '(empty pane)';
+        $('tmux-output').textContent = frame.output || '(empty pane)';
       } else if (frame.type === 'error') {
         showToast(frame.detail || 'WebSocket error');
       }
@@ -1022,10 +1053,10 @@ function connectTmuxSocket(sessionName) {
 }
 
 async function loadGitDiff() {
-  const wsPath = document.getElementById('active-workspace').value;
-  const list = document.getElementById('git-files-list');
-  const pre = document.getElementById('git-diff-pre');
-  const meta = document.getElementById('git-branch-meta');
+  const wsPath = $('active-workspace').value;
+  const list = $('git-files-list');
+  const pre = $('git-diff-pre');
+  const meta = $('git-branch-meta');
   list.replaceChildren();
   if (!wsPath) {
     meta.textContent = 'Register or select a Git repository first.';
@@ -1056,15 +1087,15 @@ async function loadGitDiff() {
 async function loadPairing(target = state.lastPairTarget) {
   state.lastPairTarget = target;
   const data = await api(`/api/v1/mobile/pairing?target=${encodeURIComponent(target)}`);
-  document.getElementById('pair-url-preview').textContent = data.preferred_url;
-  const img = document.getElementById('pair-qr-img');
-  const fallback = document.getElementById('pair-qr-fallback');
+  $('pair-url-preview').textContent = data.preferred_url;
+  const img = $('pair-qr-img');
+  const fallback = $('pair-qr-fallback');
   const shown = setQrImage(img, data.qr_svg);
   fallback.hidden = shown;
   if (!shown) {
     fallback.textContent = data.qr_error || 'Copy the pairing URL below.';
   }
-  const caLink = document.getElementById('download-ca-link');
+  const caLink = $('download-ca-link');
   caLink.hidden = !data.ca_available;
   caLink.href = withBase('/api/v1/tls/ca.crt');
   if (data.target_note) {
@@ -1074,7 +1105,7 @@ async function loadPairing(target = state.lastPairTarget) {
 
 async function loadWireguard() {
   const data = await api('/api/v1/wireguard/status');
-  const pill = document.getElementById('wg-status-pill');
+  const pill = $('wg-status-pill');
   const cfg = data.configured;
   const rt = data.runtime;
   if (!rt.tools_installed) {
@@ -1086,10 +1117,10 @@ async function loadWireguard() {
   } else {
     pill.textContent = 'Unconfigured';
   }
-  if (cfg?.endpoint) document.getElementById('wg-endpoint').value = cfg.endpoint;
-  if (cfg?.listen_port) document.getElementById('wg-port').value = String(cfg.listen_port);
+  if (cfg?.endpoint) $('wg-endpoint').value = cfg.endpoint;
+  if (cfg?.listen_port) $('wg-port').value = String(cfg.listen_port);
 
-  const list = document.getElementById('wg-peers-list');
+  const list = $('wg-peers-list');
   list.replaceChildren();
   for (const peer of cfg?.peers || []) {
     const info = el('div', { class: 'item-meta' }, [
@@ -1134,7 +1165,7 @@ async function loadMobileAndWg() {
 async function loadProvision() {
   const data = await api('/api/v1/provision/plan');
   state.artifacts = data.artifacts;
-  const list = document.getElementById('provision-list');
+  const list = $('provision-list');
   list.replaceChildren();
   for (const art of data.artifacts) {
     const info = el('div', { class: 'item-meta' }, [
@@ -1153,7 +1184,7 @@ async function loadProvision() {
 
 async function loadWol() {
   const data = await api('/api/v1/wol/targets');
-  const list = document.getElementById('wol-targets-list');
+  const list = $('wol-targets-list');
   list.replaceChildren();
   const entries = [
     ...data.detected_nics.map((n) => ({ name: `${n.name} (local)`, mac: n.mac, saved: false })),
@@ -1255,13 +1286,13 @@ async function openMediaPreview(filePath, filename, metaText = '') {
     const { blob } = await apiBlob(`/api/v1/laptop/file/raw?path=${encodeURIComponent(filePath)}`, {
       timeoutMs: 30000,
     });
-    const img = document.getElementById('media-dialog-img');
+    const img = $('media-dialog-img');
     setMediaImageUrl(img, blob);
-    document.getElementById('media-dialog-title').textContent = filename || 'Preview';
-    document.getElementById('media-dialog-meta').textContent = metaText || formatBytes(blob.size);
+    $('media-dialog-title').textContent = filename || 'Preview';
+    $('media-dialog-meta').textContent = metaText || formatBytes(blob.size);
     state.mediaDownloadPath = filePath;
     state.mediaDownloadName = filename || 'image';
-    document.getElementById('media-dialog').showModal();
+    $('media-dialog').showModal();
   } catch (err) {
     showToast(err.message);
   }
@@ -1270,22 +1301,22 @@ async function openMediaPreview(filePath, filename, metaText = '') {
 function setFilesMode(mode) {
   state.filesMode = mode === 'shots' ? 'shots' : 'browse';
   const isShots = state.filesMode === 'shots';
-  document.getElementById('files-mode-browse').classList.toggle('primary', !isShots);
-  document.getElementById('files-mode-browse').classList.toggle('secondary', isShots);
-  document.getElementById('files-mode-shots').classList.toggle('primary', isShots);
-  document.getElementById('files-mode-shots').classList.toggle('secondary', !isShots);
-  document.getElementById('laptop-fs-list').hidden = isShots;
-  document.getElementById('laptop-shots-grid').hidden = !isShots;
+  $('files-mode-browse').classList.toggle('primary', !isShots);
+  $('files-mode-browse').classList.toggle('secondary', isShots);
+  $('files-mode-shots').classList.toggle('primary', isShots);
+  $('files-mode-shots').classList.toggle('secondary', !isShots);
+  $('laptop-fs-list').hidden = isShots;
+  $('laptop-shots-grid').hidden = !isShots;
   if (isShots) loadScreenshots().catch((err) => showToast(err.message));
   else loadLaptopFs().catch((err) => showToast(err.message));
 }
 
 async function loadScreenshots() {
-  const grid = document.getElementById('laptop-shots-grid');
+  const grid = $('laptop-shots-grid');
   try {
     const data = await api('/api/v1/laptop/screenshots');
     grid.replaceChildren();
-    document.getElementById('laptop-path-pill').textContent = `Screenshots (${data.count || 0})`;
+    $('laptop-path-pill').textContent = `Screenshots (${data.count || 0})`;
     const shots = data.screenshots || [];
     if (!shots.length) {
       grid.appendChild(el('li', { class: 'muted', text: 'No screenshots found yet. Tap Screenshot or Snap & View on Home.' }));
@@ -1332,18 +1363,18 @@ async function loadScreenshots() {
 }
 
 async function loadLaptopFs(pathOverride = state.laptopPath) {
-  const list = document.getElementById('laptop-fs-list');
+  const list = $('laptop-fs-list');
   try {
-    const hidden = document.getElementById('laptop-hidden-chk').checked ? '1' : '0';
+    const hidden = $('laptop-hidden-chk').checked ? '1' : '0';
     const qs = new URLSearchParams({ hidden });
     if (pathOverride) qs.set('path', pathOverride);
     const data = await api(`/api/v1/laptop/fs?${qs.toString()}`);
     state.laptopPath = data.path;
     state.laptopParent = data.parent;
-    document.getElementById('laptop-path-pill').textContent = data.path;
-    document.getElementById('laptop-up-btn').disabled = !data.parent;
+    $('laptop-path-pill').textContent = data.path;
+    $('laptop-up-btn').disabled = !data.parent;
 
-    const crumbs = document.getElementById('laptop-breadcrumbs');
+    const crumbs = $('laptop-breadcrumbs');
     crumbs.replaceChildren();
     const bcList = data.breadcrumbs || [];
     bcList.forEach((c, idx) => {
@@ -1412,24 +1443,24 @@ async function openLaptopFile(filePath) {
   try {
     const res = await api(`/api/v1/laptop/file?path=${encodeURIComponent(filePath)}`);
     state.editingFilePath = res.path;
-    document.getElementById('file-editor-title').textContent = res.name;
-    document.getElementById('file-editor-meta').textContent = res.binary ? 'Binary' : (res.editable ? 'Editable' : 'Read-only');
-    document.getElementById('file-editor-path').textContent = res.path;
-    const ta = document.getElementById('file-editor-text');
+    $('file-editor-title').textContent = res.name;
+    $('file-editor-meta').textContent = res.binary ? 'Binary' : (res.editable ? 'Editable' : 'Read-only');
+    $('file-editor-path').textContent = res.path;
+    const ta = $('file-editor-text');
     ta.value = res.binary ? '(Binary file — inline editing disabled)' : (res.content || '');
     ta.readOnly = !res.editable;
-    document.getElementById('file-editor-save-btn').disabled = !res.editable;
-    document.getElementById('file-editor-note').textContent = res.note || (res.truncated ? 'Preview truncated at 200 KB.' : '');
-    document.getElementById('file-editor-dialog').showModal();
+    $('file-editor-save-btn').disabled = !res.editable;
+    $('file-editor-note').textContent = res.note || (res.truncated ? 'Preview truncated at 200 KB.' : '');
+    $('file-editor-dialog').showModal();
   } catch (err) {
     showToast(err.message);
   }
 }
 
 async function loadLaptopProcesses() {
-  const list = document.getElementById('laptop-proc-list');
+  const list = $('laptop-proc-list');
   try {
-    const search = document.getElementById('laptop-proc-filter').value.trim();
+    const search = $('laptop-proc-filter').value.trim();
     const qs = new URLSearchParams({ limit: '30' });
     if (search) qs.set('search', search);
     const data = await api(`/api/v1/laptop/processes?${qs.toString()}`);
@@ -1472,7 +1503,7 @@ async function loadLaptopProcesses() {
 async function loadLaptopServices() {
   try {
     const res = await api('/api/v1/laptop/services');
-    const list = document.getElementById('laptop-svc-list');
+    const list = $('laptop-svc-list');
     list.replaceChildren();
     for (const s of res.services || []) {
       list.appendChild(
@@ -1492,25 +1523,25 @@ function stopCameraPeek() {
     clearInterval(state.cameraTimer);
     state.cameraTimer = null;
   }
-  const btn = document.getElementById('camera-live-btn');
+  const btn = $('camera-live-btn');
   if (btn) btn.textContent = 'Start Auto Peek';
-  const pill = document.getElementById('camera-status-pill');
+  const pill = $('camera-status-pill');
   if (pill && pill.textContent === 'Live Peek') pill.textContent = 'Stopped';
 }
 
 async function captureCameraSnapshot() {
   if (state.cameraBusy) return;
   state.cameraBusy = true;
-  const pill = document.getElementById('camera-status-pill');
-  const note = document.getElementById('camera-privacy-note');
+  const pill = $('camera-status-pill');
+  const note = $('camera-privacy-note');
   pill.textContent = 'Capturing...';
   try {
-    const dev = document.getElementById('camera-device-select').value;
+    const dev = $('camera-device-select').value;
     const qs = dev ? `?device=${encodeURIComponent(dev)}` : '';
     const { blob, headers } = await apiBlob(`/api/v1/camera/snapshot${qs}`, { timeoutMs: 15000 });
-    setMediaImageUrl(document.getElementById('camera-preview-img'), blob);
+    setMediaImageUrl($('camera-preview-img'), blob);
     state.lastCameraBlob = blob;
-    document.getElementById('camera-save-btn').disabled = false;
+    $('camera-save-btn').disabled = false;
     const usedDev = headers.get('x-camera-device') || dev || 'camera';
     pill.textContent = state.cameraTimer ? `Live Peek · ${usedDev}` : `Captured · ${usedDev}`;
     if (note) note.textContent = 'On-demand frame capture only. Camera hardware closes cleanly after each snapshot.';
@@ -1527,7 +1558,7 @@ async function captureCameraSnapshot() {
 async function openCameraPeek() {
   try {
     const data = await api('/api/v1/camera/devices');
-    const sel = document.getElementById('camera-device-select');
+    const sel = $('camera-device-select');
     sel.replaceChildren();
     const cams = data.cameras || [];
     if (!cams.length) {
@@ -1537,7 +1568,7 @@ async function openCameraPeek() {
         sel.appendChild(el('option', { value: cam.device, text: `${cam.label} (${cam.device})` }));
       }
     }
-    document.getElementById('camera-dialog').showModal();
+    $('camera-dialog').showModal();
     if (cams.length) await captureCameraSnapshot();
   } catch (err) {
     showToast(err.message);
@@ -1547,7 +1578,7 @@ async function openCameraPeek() {
 async function loadRelayStatus() {
   try {
     const data = await api('/api/v1/relay/status');
-    const pill = document.getElementById('relay-status-pill');
+    const pill = $('relay-status-pill');
     pill.classList.remove('ok', 'warn');
     if (data.connected) {
       pill.textContent = 'Connected';
@@ -1558,9 +1589,9 @@ async function loadRelayStatus() {
     } else {
       pill.textContent = 'Disabled';
     }
-    if (data.relay_url) document.getElementById('relay-url-input').value = data.relay_url;
-    document.getElementById('relay-enabled-chk').checked = Boolean(data.enabled);
-    document.getElementById('relay-remote-url').textContent = data.remote_base_url || '—';
+    if (data.relay_url) $('relay-url-input').value = data.relay_url;
+    $('relay-enabled-chk').checked = Boolean(data.enabled);
+    $('relay-remote-url').textContent = data.remote_base_url || '—';
   } catch {}
 }
 
@@ -1568,14 +1599,14 @@ async function loadPrivacyStatus() {
   try {
     const data = await api('/api/v1/privacy/status');
     const policy = data.policy || {};
-    document.getElementById('priv-e2e-relay').checked = Boolean(policy.require_e2e_for_relay);
-    document.getElementById('priv-remote-unlock').checked = Boolean(policy.remote_unlock_enabled);
-    document.getElementById('priv-camera-enabled').checked = Boolean(policy.camera_enabled);
-    document.getElementById('priv-files-read').checked = Boolean(policy.files_read_enabled);
-    document.getElementById('priv-files-write').checked = Boolean(policy.files_write_enabled);
-    document.getElementById('priv-clipboard').checked = Boolean(policy.clipboard_enabled);
+    $('priv-e2e-relay').checked = Boolean(policy.require_e2e_for_relay);
+    $('priv-remote-unlock').checked = Boolean(policy.remote_unlock_enabled);
+    $('priv-camera-enabled').checked = Boolean(policy.camera_enabled);
+    $('priv-files-read').checked = Boolean(policy.files_read_enabled);
+    $('priv-files-write').checked = Boolean(policy.files_write_enabled);
+    $('priv-clipboard').checked = Boolean(policy.clipboard_enabled);
 
-    const pill = document.getElementById('privacy-overall-pill');
+    const pill = $('privacy-overall-pill');
     pill.classList.remove('ok', 'warn');
     if (data.all_passed) {
       pill.textContent = `${data.passed_count}/${data.total_checks} Passed`;
@@ -1585,7 +1616,7 @@ async function loadPrivacyStatus() {
       pill.classList.add('warn');
     }
 
-    const list = document.getElementById('privacy-checks-list');
+    const list = $('privacy-checks-list');
     list.replaceChildren();
     for (const chk of data.checks || []) {
       list.appendChild(
@@ -1604,7 +1635,7 @@ async function loadPrivacyStatus() {
 async function loadPrivacyAudit() {
   try {
     const data = await api('/api/v1/privacy/audit?limit=30');
-    const list = document.getElementById('privacy-audit-list');
+    const list = $('privacy-audit-list');
     list.replaceChildren();
     const rows = data.audit || [];
     if (!rows.length) {
@@ -1629,7 +1660,7 @@ async function loadPrivacyAudit() {
 async function loadFeedback() {
   try {
     const data = await api('/api/v1/feedback?limit=25');
-    const list = document.getElementById('feedback-list');
+    const list = $('feedback-list');
     list.replaceChildren();
     const entries = data.entries || [];
     if (!entries.length) {
@@ -1697,7 +1728,7 @@ async function performLogin(tokenValue) {
   state.authenticated = true;
   updateTransportBadge();
   updateAuthButton();
-  const dlg = document.getElementById('auth-dialog');
+  const dlg = $('auth-dialog');
   if (dlg.open) dlg.close('authenticated');
   await refreshAll();
   showToast(state.e2eKey ? 'Connected with E2EE encryption.' : 'Connected to workstation.');
@@ -1709,7 +1740,7 @@ async function handleHashPairing() {
   const rawToken = decodeURIComponent(hash.slice('#pair='.length));
   history.replaceState(null, '', window.location.pathname + window.location.search);
   if (!rawToken) return false;
-  const sub = document.getElementById('host-subtitle');
+  const sub = $('host-subtitle');
   const prevSub = sub.textContent;
   sub.textContent = 'Pairing with workstation...';
   try {
@@ -1718,13 +1749,13 @@ async function handleHashPairing() {
   } catch (err) {
     sub.textContent = prevSub;
     openAuthDialog();
-    document.getElementById('auth-error').textContent = err.message || 'QR pairing timed out.';
+    $('auth-error').textContent = err.message || 'QR pairing timed out.';
     return false;
   }
 }
 
 /* ── Event Bindings ────────────────────────────────────────────── */
-document.getElementById('auth-btn').addEventListener('click', async () => {
+$('auth-btn').addEventListener('click', async () => {
   if (!state.authenticated) {
     openAuthDialog();
     return;
@@ -1739,24 +1770,24 @@ document.getElementById('auth-btn').addEventListener('click', async () => {
   showToast('Signed out.');
 });
 
-document.getElementById('auth-cancel-btn').addEventListener('click', () => {
-  document.getElementById('auth-dialog').close('cancel');
+$('auth-cancel-btn').addEventListener('click', () => {
+  $('auth-dialog').close('cancel');
 });
 
-document.getElementById('auth-form').addEventListener('submit', async (e) => {
+$('auth-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const form = e.currentTarget;
   if (!form.reportValidity()) return;
-  const tok = document.getElementById('auth-token-input').value;
+  const tok = $('auth-token-input').value;
   try {
     await performLogin(tok);
     form.reset();
   } catch (err) {
-    document.getElementById('auth-error').textContent = err.message;
+    $('auth-error').textContent = err.message;
   }
 });
 
-document.getElementById('refresh-btn').addEventListener('click', async () => {
+$('refresh-btn').addEventListener('click', async () => {
   try {
     await refreshAll();
     showToast('Refreshed status.');
@@ -1765,25 +1796,25 @@ document.getElementById('refresh-btn').addEventListener('click', async () => {
   }
 });
 
-document.getElementById('theme-btn').addEventListener('click', () => {
+$('theme-btn').addEventListener('click', () => {
   const root = document.documentElement;
   const next = root.dataset.theme === 'light' ? 'dark' : 'light';
   root.dataset.theme = next;
   localStorage.setItem('strain-theme', next);
 });
 
-document.getElementById('inhibit-btn').addEventListener('click', async () => {
+$('inhibit-btn').addEventListener('click', async () => {
   try {
     const res = await api('/api/v1/inhibit/toggle', { method: 'POST' });
-    document.getElementById('inhibit-btn').setAttribute('aria-checked', res.active ? 'true' : 'false');
-    document.getElementById('inhibit-label').textContent = res.active ? 'Awake: On' : 'Awake: Off';
+    $('inhibit-btn').setAttribute('aria-checked', res.active ? 'true' : 'false');
+    $('inhibit-label').textContent = res.active ? 'Awake: On' : 'Awake: Off';
     showToast(res.active ? 'Laptop kept awake.' : 'Idle sleep allowed.');
   } catch (err) {
     showToast(err.message);
   }
 });
 
-document.getElementById('home-apps-refresh').addEventListener('click', loadHomeApps);
+$('home-apps-refresh').addEventListener('click', loadHomeApps);
 
 for (const btn of document.querySelectorAll('.quick-act-btn')) {
   btn.addEventListener('click', async () => {
@@ -1818,10 +1849,10 @@ async function runLaptopLaunch(target) {
   }
 }
 
-document.getElementById('laptop-launch-form').addEventListener('submit', async (e) => {
+$('laptop-launch-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
-  const input = document.getElementById('laptop-launch-target');
+  const input = $('laptop-launch-target');
   await runLaptopLaunch(input.value.trim());
   input.value = '';
 });
@@ -1829,16 +1860,72 @@ for (const btn of document.querySelectorAll('.laptop-quick-launch')) {
   btn.addEventListener('click', () => runLaptopLaunch(btn.dataset.target));
 }
 
-async function askJarvisQuick(promptText) {
-  const box = document.getElementById('home-jarvis-reply');
+async function runAntigravityPrompt(promptText, onUpdate) {
+  const workspace =
+    $('active-workspace')?.value ||
+    state.overview?.active_project ||
+    state.overview?.suggested_workspace ||
+    '';
+  const mode = $('launch-mode')?.value || 'accept-edits';
+  const started = await api('/api/v1/agy/run', {
+    method: 'POST',
+    body: JSON.stringify({ workspace, prompt: promptText, mode, sandbox: true }),
+  });
+  state.activeJobId = started.job_id;
+  $('job-status-pill').textContent = 'running';
+  if (onUpdate) onUpdate({ status: 'running', reply: 'Running Antigravity...', lines: ['Running Antigravity...'], workspace: started.workspace });
+
+  return await new Promise((resolve, reject) => {
+    clearInterval(state.jobTimer);
+    const poll = async () => {
+      try {
+        const job = await api(`/api/v1/agy/jobs/${encodeURIComponent(started.job_id)}`);
+        $('job-status-pill').textContent = job.status;
+        const readable = job.reply || (job.lines || []).join('\n') || '(running...)';
+        $('agy-job-output').textContent = readable;
+        if (onUpdate) onUpdate(job);
+        if (job.status !== 'running') {
+          clearInterval(state.jobTimer);
+          state.jobTimer = null;
+          resolve(job);
+        }
+      } catch (err) {
+        clearInterval(state.jobTimer);
+        state.jobTimer = null;
+        $('job-status-pill').textContent = 'error';
+        reject(err);
+      }
+    };
+    state.jobTimer = setInterval(poll, 1000);
+  });
+}
+
+async function askJarvisQuick(promptText, forceAgy = false) {
+  const box = $('home-jarvis-reply');
+  const trimmed = (promptText || '').trim();
+  if (!trimmed) return;
+  const agyMatch = trimmed.match(/^(?:\/agy|agy:)\s*(.+)$/i);
+  if (forceAgy || agyMatch) {
+    const cmdText = (agyMatch ? agyMatch[1] : trimmed).trim();
+    box.textContent = 'Running in Antigravity...';
+    try {
+      const job = await runAntigravityPrompt(cmdText, (j) => {
+        if (j.reply) box.textContent = j.reply;
+      });
+      box.textContent = job.reply || (job.lines || []).join('\n') || `Antigravity ${job.status}.`;
+    } catch (err) {
+      box.textContent = err.message;
+    }
+    return;
+  }
   box.textContent = 'Running...';
   try {
-    const provSel = document.getElementById('cipher-provider-select')?.value || null;
+    const provSel = $('cipher-provider-select')?.value || null;
     const res = await api('/api/v1/cipher/chat', {
       method: 'POST',
       timeoutMs: 120000,
       body: JSON.stringify({
-        message: promptText,
+        message: trimmed,
         provider: provSel || null,
       }),
     });
@@ -1857,7 +1944,7 @@ async function askJarvisQuick(promptText) {
 
 function closeVitalsInspector() {
   state.telemetryFocus = null;
-  const panel = document.getElementById('home-vitals-inspector');
+  const panel = $('home-vitals-inspector');
   if (panel) panel.hidden = true;
   for (const btn of document.querySelectorAll('.vital-btn')) {
     btn.setAttribute('aria-expanded', 'false');
@@ -1877,10 +1964,10 @@ async function inspectVitalTelemetry(focus, toggleIfSame = false) {
   for (const btn of document.querySelectorAll('.vital-btn')) {
     btn.setAttribute('aria-expanded', btn.dataset.focus === focus ? 'true' : 'false');
   }
-  const panel = document.getElementById('home-vitals-inspector');
-  const titleEl = document.getElementById('vitals-inspector-title');
-  const subEl = document.getElementById('vitals-inspector-sub');
-  const listEl = document.getElementById('vitals-inspector-list');
+  const panel = $('home-vitals-inspector');
+  const titleEl = $('vitals-inspector-title');
+  const subEl = $('vitals-inspector-sub');
+  const listEl = $('vitals-inspector-list');
   panel.hidden = false;
   titleEl.textContent = `Inspecting ${focus.toUpperCase()}...`;
   subEl.textContent = 'Fetching live laptop metrics...';
@@ -1953,7 +2040,7 @@ async function inspectVitalTelemetry(focus, toggleIfSame = false) {
                 class: 'btn secondary',
                 text: 'Open Folder',
                 onclick: async () => {
-                  selectTab(document.getElementById('tab-files'));
+                  selectTab($('tab-files'));
                   await setFilesMode('browse');
                   await loadLaptopDirectory(f.path);
                 },
@@ -2030,11 +2117,11 @@ async function inspectVitalTelemetry(focus, toggleIfSame = false) {
 for (const btn of document.querySelectorAll('.vital-btn')) {
   btn.addEventListener('click', () => inspectVitalTelemetry(btn.dataset.focus || 'cpu', true));
 }
-document.getElementById('vitals-inspector-refresh').addEventListener('click', () => {
+$('vitals-inspector-refresh').addEventListener('click', () => {
   if (state.telemetryFocus) inspectVitalTelemetry(state.telemetryFocus, false);
 });
-document.getElementById('vitals-inspector-close').addEventListener('click', closeVitalsInspector);
-document.getElementById('vitals-inspector-ask').addEventListener('click', () => {
+$('vitals-inspector-close').addEventListener('click', closeVitalsInspector);
+$('vitals-inspector-ask').addEventListener('click', () => {
   const map = {
     cpu: 'cpu usage',
     ram: 'what is using my ram',
@@ -2047,25 +2134,35 @@ document.getElementById('vitals-inspector-ask').addEventListener('click', () => 
   askJarvisQuick(q);
 });
 
-document.getElementById('home-jarvis-form').addEventListener('submit', async (e) => {
+$('home-jarvis-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
-  const input = document.getElementById('home-jarvis-input');
+  const input = $('home-jarvis-input');
   const q = input.value.trim();
   input.value = '';
-  await askJarvisQuick(q);
+  await askJarvisQuick(q, false);
+});
+$('home-agy-btn').addEventListener('click', async () => {
+  const input = $('home-jarvis-input');
+  const q = input.value.trim();
+  if (!q) {
+    $('home-jarvis-form').reportValidity();
+    return;
+  }
+  input.value = '';
+  await askJarvisQuick(q, true);
 });
 for (const chip of document.querySelectorAll('.home-prompt-chip')) {
   chip.addEventListener('click', () => askJarvisQuick(chip.dataset.prompt));
 }
 
 /* File explorer controls */
-document.getElementById('files-mode-browse').addEventListener('click', () => setFilesMode('browse'));
-document.getElementById('files-mode-shots').addEventListener('click', () => setFilesMode('shots'));
-document.getElementById('laptop-upload-btn').addEventListener('click', () => {
-  document.getElementById('laptop-upload-input').click();
+$('files-mode-browse').addEventListener('click', () => setFilesMode('browse'));
+$('files-mode-shots').addEventListener('click', () => setFilesMode('shots'));
+$('laptop-upload-btn').addEventListener('click', () => {
+  $('laptop-upload-input').click();
 });
-document.getElementById('laptop-upload-input').addEventListener('change', async (e) => {
+$('laptop-upload-input').addEventListener('change', async (e) => {
   const input = e.currentTarget;
   const file = input.files?.[0];
   input.value = '';
@@ -2093,7 +2190,7 @@ document.getElementById('laptop-upload-input').addEventListener('change', async 
     showToast(err.message);
   }
 });
-document.getElementById('snap-view-btn').addEventListener('click', async () => {
+$('snap-view-btn').addEventListener('click', async () => {
   try {
     const res = await api('/api/v1/laptop/quick', {
       method: 'POST',
@@ -2108,45 +2205,45 @@ document.getElementById('snap-view-btn').addEventListener('click', async () => {
     showToast(err.message);
   }
 });
-document.getElementById('open-camera-btn').addEventListener('click', openCameraPeek);
-document.getElementById('camera-snap-btn').addEventListener('click', captureCameraSnapshot);
-document.getElementById('camera-live-btn').addEventListener('click', () => {
+$('open-camera-btn').addEventListener('click', openCameraPeek);
+$('camera-snap-btn').addEventListener('click', captureCameraSnapshot);
+$('camera-live-btn').addEventListener('click', () => {
   if (state.cameraTimer) {
     stopCameraPeek();
   } else {
     captureCameraSnapshot();
     state.cameraTimer = setInterval(captureCameraSnapshot, 1100);
-    document.getElementById('camera-live-btn').textContent = 'Stop Auto Peek';
+    $('camera-live-btn').textContent = 'Stop Auto Peek';
   }
 });
-document.getElementById('camera-save-btn').addEventListener('click', () => {
+$('camera-save-btn').addEventListener('click', () => {
   if (!state.lastCameraBlob) return;
   triggerBlobDownload(state.lastCameraBlob, `camera-${Date.now()}.jpg`);
 });
-document.getElementById('camera-close-btn').addEventListener('click', () => {
+$('camera-close-btn').addEventListener('click', () => {
   stopCameraPeek();
-  document.getElementById('camera-dialog').close('close');
+  $('camera-dialog').close('close');
 });
-document.getElementById('camera-dialog').addEventListener('close', stopCameraPeek);
-document.getElementById('media-dialog-close-btn').addEventListener('click', () => {
-  document.getElementById('media-dialog').close('close');
+$('camera-dialog').addEventListener('close', stopCameraPeek);
+$('media-dialog-close-btn').addEventListener('click', () => {
+  $('media-dialog').close('close');
 });
-document.getElementById('media-dialog-download-btn').addEventListener('click', () => {
+$('media-dialog-download-btn').addEventListener('click', () => {
   if (state.mediaDownloadPath) {
     downloadLaptopFile(state.mediaDownloadPath, state.mediaDownloadName || 'file');
   }
 });
 
-document.getElementById('clipboard-pull-btn').addEventListener('click', async () => {
+$('clipboard-pull-btn').addEventListener('click', async () => {
   try {
     const res = await api('/api/v1/laptop/clipboard');
     const txt = res.text || '';
-    document.getElementById('clipboard-preview').textContent = txt || '(clipboard empty)';
+    $('clipboard-preview').textContent = txt || '(clipboard empty)';
     if (!txt) {
       showToast('Workstation clipboard is empty.');
       return;
     }
-    document.getElementById('clipboard-input').value = txt;
+    $('clipboard-input').value = txt;
     try {
       await copyText(txt);
       showToast('Copied workstation clipboard.');
@@ -2157,15 +2254,15 @@ document.getElementById('clipboard-pull-btn').addEventListener('click', async ()
     showToast(err.message);
   }
 });
-document.getElementById('clipboard-form').addEventListener('submit', async (e) => {
+$('clipboard-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const txt = document.getElementById('clipboard-input').value;
+  const txt = $('clipboard-input').value;
   try {
     await api('/api/v1/laptop/clipboard', {
       method: 'POST',
       body: JSON.stringify({ text: txt }),
     });
-    document.getElementById('clipboard-preview').textContent = txt;
+    $('clipboard-preview').textContent = txt;
     showToast('Sent text to workstation clipboard.');
   } catch (err) {
     showToast(err.message);
@@ -2175,24 +2272,24 @@ document.getElementById('clipboard-form').addEventListener('submit', async (e) =
 function ensureBrowseModeUi() {
   if (state.filesMode === 'browse') return;
   state.filesMode = 'browse';
-  document.getElementById('files-mode-browse').classList.add('primary');
-  document.getElementById('files-mode-browse').classList.remove('secondary');
-  document.getElementById('files-mode-shots').classList.add('secondary');
-  document.getElementById('files-mode-shots').classList.remove('primary');
-  document.getElementById('laptop-fs-list').hidden = false;
-  document.getElementById('laptop-shots-grid').hidden = true;
+  $('files-mode-browse').classList.add('primary');
+  $('files-mode-browse').classList.remove('secondary');
+  $('files-mode-shots').classList.add('secondary');
+  $('files-mode-shots').classList.remove('primary');
+  $('laptop-fs-list').hidden = false;
+  $('laptop-shots-grid').hidden = true;
 }
 
-document.getElementById('laptop-up-btn').addEventListener('click', () => {
+$('laptop-up-btn').addEventListener('click', () => {
   if (!state.laptopParent) return;
   ensureBrowseModeUi();
   loadLaptopFs(state.laptopParent).catch((err) => showToast(err.message));
 });
-document.getElementById('laptop-refresh-btn').addEventListener('click', () => {
+$('laptop-refresh-btn').addEventListener('click', () => {
   if (state.filesMode === 'shots') loadScreenshots().catch((err) => showToast(err.message));
   else loadLaptopFs().catch((err) => showToast(err.message));
 });
-document.getElementById('laptop-hidden-chk').addEventListener('change', () => {
+$('laptop-hidden-chk').addEventListener('change', () => {
   ensureBrowseModeUi();
   loadLaptopFs().catch((err) => showToast(err.message));
 });
@@ -2203,16 +2300,16 @@ for (const btn of document.querySelectorAll('.file-shortcut')) {
   });
 }
 
-document.getElementById('laptop-term-here-btn').addEventListener('click', async () => {
+$('laptop-term-here-btn').addEventListener('click', async () => {
   try {
     const res = await api('/api/v1/laptop/terminal', {
       method: 'POST',
       body: JSON.stringify({ path: state.laptopPath, session: 'laptop' }),
     });
     await refreshAll();
-    document.getElementById('session-select').value = res.session;
+    $('session-select').value = res.session;
     connectTmuxSocket(res.session);
-    selectTab(document.getElementById('tab-cipher'));
+    selectTab($('tab-cipher'));
     const devDetails = document.querySelector('#panel-cipher > details');
     if (devDetails) devDetails.open = true;
     showToast(`Opened tmux session in ${res.path}`);
@@ -2221,10 +2318,10 @@ document.getElementById('laptop-term-here-btn').addEventListener('click', async 
   }
 });
 
-document.getElementById('laptop-mkdir-form').addEventListener('submit', async (e) => {
+$('laptop-mkdir-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
-  const nameEl = document.getElementById('laptop-mkdir-name');
+  const nameEl = $('laptop-mkdir-name');
   const base = state.laptopPath || '~';
   const target = base === '~' ? nameEl.value.trim() : `${base}/${nameEl.value.trim()}`;
   try {
@@ -2237,31 +2334,31 @@ document.getElementById('laptop-mkdir-form').addEventListener('submit', async (e
   }
 });
 
-document.getElementById('file-editor-close-btn').addEventListener('click', () => {
-  document.getElementById('file-editor-dialog').close('close');
+$('file-editor-close-btn').addEventListener('click', () => {
+  $('file-editor-dialog').close('close');
 });
-document.getElementById('file-editor-save-btn').addEventListener('click', async () => {
+$('file-editor-save-btn').addEventListener('click', async () => {
   if (!state.editingFilePath) return;
   try {
-    const content = document.getElementById('file-editor-text').value;
+    const content = $('file-editor-text').value;
     await api('/api/v1/laptop/file', {
       method: 'POST',
       body: JSON.stringify({ path: state.editingFilePath, content }),
     });
-    document.getElementById('file-editor-dialog').close('saved');
+    $('file-editor-dialog').close('saved');
     await loadLaptopFs();
     showToast('Saved file changes.');
   } catch (err) {
-    document.getElementById('file-editor-note').textContent = err.message;
+    $('file-editor-note').textContent = err.message;
     showToast(err.message);
   }
 });
 
 /* Developer Console + Git + tmux */
-document.getElementById('project-form').addEventListener('submit', async (e) => {
+$('project-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
-  const input = document.getElementById('project-path');
+  const input = $('project-path');
   try {
     await api('/api/v1/projects', { method: 'POST', body: JSON.stringify({ path: input.value.trim(), activate: true }) });
     input.value = '';
@@ -2273,20 +2370,22 @@ document.getElementById('project-form').addEventListener('submit', async (e) => 
 });
 
 async function launchTmux(launchAgy) {
-  const form = document.getElementById('launch-form');
+  const form = $('launch-form');
   if (!form.reportValidity()) return;
+  const promptEl = $('launch-prompt');
   const payload = {
-    name: document.getElementById('launch-session').value.trim(),
-    workspace: document.getElementById('active-workspace').value,
-    mode: document.getElementById('launch-mode').value,
-    isolation: document.getElementById('launch-isolation').value,
+    name: $('launch-session').value.trim(),
+    workspace: $('active-workspace').value,
+    mode: $('launch-mode').value,
+    isolation: $('launch-isolation').value,
     launch_agy: launchAgy,
-    prompt: document.getElementById('launch-prompt').value.trim() || null,
+    prompt: promptEl.value.trim() || null,
   };
+  promptEl.value = '';
   try {
     const res = await api('/api/v1/tmux/sessions', { method: 'POST', body: JSON.stringify(payload) });
     await refreshAll();
-    document.getElementById('session-select').value = res.session.name;
+    $('session-select').value = res.session.name;
     connectTmuxSocket(res.session.name);
     showToast(`Started tmux session "${res.session.name}".`);
   } catch (err) {
@@ -2294,21 +2393,21 @@ async function launchTmux(launchAgy) {
   }
 }
 
-document.getElementById('launch-form').addEventListener('submit', async (e) => {
+$('launch-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   await launchTmux(true);
 });
-document.getElementById('launch-shell-btn').addEventListener('click', () => launchTmux(false));
+$('launch-shell-btn').addEventListener('click', () => launchTmux(false));
 
-document.getElementById('session-select').addEventListener('change', (e) => {
+$('session-select').addEventListener('change', (e) => {
   if (e.target.value) connectTmuxSocket(e.target.value);
   else closeTmuxSocket();
 });
 
-const devConsoleDetails = document.querySelector('#panel-cipher > details');
+const devConsoleDetails = $('dev-console-details');
 if (devConsoleDetails) {
   devConsoleDetails.addEventListener('toggle', () => {
-    const sess = document.getElementById('session-select')?.value;
+    const sess = $('session-select')?.value;
     if (devConsoleDetails.open && sess && state.authenticated) {
       connectTmuxSocket(sess);
     } else if (!devConsoleDetails.open) {
@@ -2317,19 +2416,19 @@ if (devConsoleDetails) {
   });
 }
 
-document.getElementById('capture-btn').addEventListener('click', async () => {
-  const sess = document.getElementById('session-select').value;
+$('capture-btn').addEventListener('click', async () => {
+  const sess = $('session-select').value;
   if (!sess) return;
   try {
     const res = await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}/capture`);
-    document.getElementById('tmux-output').textContent = res.output || '(empty pane)';
+    $('tmux-output').textContent = res.output || '(empty pane)';
   } catch (err) {
     showToast(err.message);
   }
 });
 
-document.getElementById('kill-session-btn').addEventListener('click', async () => {
-  const sess = document.getElementById('session-select').value;
+$('kill-session-btn').addEventListener('click', async () => {
+  const sess = $('session-select').value;
   if (!sess || !(await confirmAction(`Kill tmux session "${sess}"?`))) return;
   try {
     await api(`/api/v1/tmux/sessions/${encodeURIComponent(sess)}`, { method: 'DELETE' });
@@ -2342,7 +2441,7 @@ document.getElementById('kill-session-btn').addEventListener('click', async () =
 
 for (const btn of document.querySelectorAll('.key-btn')) {
   btn.addEventListener('click', async () => {
-    const sess = document.getElementById('session-select').value;
+    const sess = $('session-select').value;
     if (!sess) return;
     const rawKey = btn.dataset.rawKey;
     const litKey = btn.dataset.literalKey;
@@ -2366,10 +2465,10 @@ for (const btn of document.querySelectorAll('.key-btn')) {
   });
 }
 
-document.getElementById('tmux-send-form').addEventListener('submit', async (e) => {
+$('tmux-send-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const sess = document.getElementById('session-select').value;
-  const input = document.getElementById('tmux-input');
+  const sess = $('session-select').value;
+  const input = $('tmux-input');
   if (!sess || !input.value) return;
   const text = input.value;
   input.value = '';
@@ -2387,47 +2486,27 @@ document.getElementById('tmux-send-form').addEventListener('submit', async (e) =
   }
 });
 
-document.getElementById('agy-job-form').addEventListener('submit', async (e) => {
+$('agy-job-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
-  const workspace = document.getElementById('active-workspace').value;
-  const prompt = document.getElementById('agy-job-prompt').value.trim();
-  if (!workspace) {
-    showToast('Select a Git workspace first.');
-    return;
-  }
+  const promptEl = $('agy-job-prompt');
+  const prompt = promptEl.value.trim();
+  const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+  promptEl.value = '';
+  if (submitBtn) submitBtn.disabled = true;
+  $('agy-job-output').textContent = 'Dispatching to Antigravity...';
   try {
-    const started = await api('/api/v1/agy/run', {
-      method: 'POST',
-      body: JSON.stringify({ workspace, prompt, mode: document.getElementById('launch-mode').value, sandbox: true }),
-    });
-    state.activeJobId = started.job_id;
-    document.getElementById('job-status-pill').textContent = 'running';
-    clearInterval(state.jobTimer);
-    state.jobTimer = setInterval(async () => {
-      try {
-        const job = await api(`/api/v1/agy/jobs/${encodeURIComponent(state.activeJobId)}`);
-        document.getElementById('job-status-pill').textContent = job.status;
-        document.getElementById('agy-job-output').textContent = job.lines.join('\n') || '(running...)';
-        if (job.status !== 'running') {
-          clearInterval(state.jobTimer);
-          state.jobTimer = null;
-        }
-      } catch (err) {
-        clearInterval(state.jobTimer);
-        state.jobTimer = null;
-        document.getElementById('job-status-pill').textContent = 'error';
-        showToast(err.message);
-      }
-    }, 1000);
+    await runAntigravityPrompt(prompt);
   } catch (err) {
     showToast(err.message);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
   }
 });
 
-document.getElementById('diff-refresh-btn').addEventListener('click', loadGitDiff);
-document.getElementById('revert-selected-btn').addEventListener('click', async () => {
-  const wsPath = document.getElementById('active-workspace').value;
+$('diff-refresh-btn').addEventListener('click', loadGitDiff);
+$('revert-selected-btn').addEventListener('click', async () => {
+  const wsPath = $('active-workspace').value;
   const paths = [...document.querySelectorAll('#git-files-list input:checked')].map((n) => n.value);
   if (!wsPath || !paths.length) return;
   if (!(await confirmAction(`Revert ${paths.length} selected file(s) back to HEAD?`))) return;
@@ -2442,7 +2521,7 @@ document.getElementById('revert-selected-btn').addEventListener('click', async (
 
 /* CIPHER Panel + Verify Loop */
 function appendCipherChat(role, text, meta = '') {
-  const log = document.getElementById('cipher-chat-log');
+  const log = $('cipher-chat-log');
   if (log.firstChild && log.firstChild.nodeType === Node.TEXT_NODE) {
     log.replaceChildren();
   }
@@ -2462,7 +2541,7 @@ function updateCipherChatNode(node, text, meta = '') {
   if (!node) return;
   node.labelEl.textContent = `CIPHER${meta ? ` (${meta})` : ''}: `;
   node.bodyEl.textContent = text;
-  const log = document.getElementById('cipher-chat-log');
+  const log = $('cipher-chat-log');
   log.scrollTop = log.scrollHeight;
 }
 
@@ -2486,7 +2565,7 @@ async function streamCipherPrompt(message, model, provider, onMeta, onDelta) {
 
   const res = await fetch(withBase('/api/v1/cipher/stream'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: clientHeaders(),
     body: payload,
   });
   if (!res.ok) {
@@ -2577,12 +2656,13 @@ async function streamCipherPrompt(message, model, provider, onMeta, onDelta) {
 }
 
 function renderProviderData(pRes) {
-  const provSel = document.getElementById('cipher-provider-select');
-  const privSel = document.getElementById('cipher-privacy-select');
-  const cacheChk = document.getElementById('cipher-cache-chk');
-  const noteEl = document.getElementById('cipher-provider-note');
-  if (!pRes || pRes.supported === false) {
-    noteEl.textContent = 'Running standard local Ollama mode (provider switcher unavailable on this CIPHER build).';
+  const provSel = $('cipher-provider-select');
+  const privSel = $('cipher-privacy-select');
+  const cacheChk = $('cipher-cache-chk');
+  const noteEl = $('cipher-provider-note');
+  state.cipherProvidersSupported = Boolean(pRes && pRes.supported !== false);
+  if (!state.cipherProvidersSupported) {
+    noteEl.textContent = 'Standard local Ollama mode active.';
     return;
   }
   const settings = pRes.settings || {};
@@ -2607,13 +2687,13 @@ async function loadCipherProviders() {
     const res = await api('/api/v1/cipher/providers');
     renderProviderData(res);
   } catch (err) {
-    document.getElementById('cipher-provider-note').textContent = err.message;
+    $('cipher-provider-note').textContent = err.message;
   }
 }
 
 async function loadCipherVault() {
-  const sumEl = document.getElementById('cipher-vault-summary');
-  const listEl = document.getElementById('cipher-vault-list');
+  const sumEl = $('cipher-vault-summary');
+  const listEl = $('cipher-vault-list');
   try {
     const res = await api('/api/v1/cipher/vault?limit=15');
     if (res.supported === false) {
@@ -2648,14 +2728,14 @@ async function loadCipherVault() {
 }
 
 function renderCipherLoops(loops) {
-  const list = document.getElementById('cipher-loops-list');
+  const list = $('cipher-loops-list');
   list.replaceChildren();
   if (!loops.length) {
     list.appendChild(el('li', { class: 'muted', text: 'No verification loops started yet.' }));
     return;
   }
   const latest = loops[0];
-  document.getElementById('cipher-loop-pill').textContent = `${latest.status} (${latest.current_iteration}/${latest.max_iterations})`;
+  $('cipher-loop-pill').textContent = `${latest.status} (${latest.current_iteration}/${latest.max_iterations})`;
   for (const job of loops) {
     const iterNotes = (job.iterations || [])
       .map((it) => `#${it.iteration}[${it.verdict}]: ${it.critic_summary || (it.issues || []).join('; ') || 'checked'}`)
@@ -2702,14 +2782,22 @@ async function loadCipherLoops() {
 }
 
 async function loadCipherPanel() {
-  const pill = document.getElementById('cipher-status-pill');
-  const meta = document.getElementById('cipher-status-meta');
-  const wsInput = document.getElementById('cipher-loop-workspace');
-  if (!wsInput.value && state.overview?.active_project) {
-    wsInput.value = state.overview.active_project;
+  const pill = $('cipher-status-pill');
+  const meta = $('cipher-status-meta');
+  const wsInput = $('cipher-loop-workspace');
+  if (!wsInput.value) {
+    wsInput.value = state.overview?.active_project || state.overview?.suggested_workspace || '';
   }
 
-  const st = await api('/api/v1/cipher/status');
+  let st;
+  try {
+    st = await api('/api/v1/cipher/status');
+  } catch (err) {
+    pill.textContent = 'OFFLINE';
+    pill.classList.remove('teal');
+    meta.textContent = err.message || 'CIPHER unavailable.';
+    return;
+  }
   pill.textContent = st.online ? 'ONLINE' : 'OFFLINE';
   pill.classList.toggle('teal', Boolean(st.online));
   const provs = st.health?.providers || [];
@@ -2723,9 +2811,9 @@ async function loadCipherPanel() {
     : 'CIPHER is offline. Tap "Start CIPHER" to launch locally.';
 
   if (!st.online) {
-    document.getElementById('cipher-traps-list').replaceChildren();
-    document.getElementById('cipher-loops-list').replaceChildren();
-    document.getElementById('cipher-vault-list').replaceChildren();
+    $('cipher-traps-list').replaceChildren();
+    $('cipher-loops-list').replaceChildren();
+    $('cipher-vault-list').replaceChildren();
     return;
   }
 
@@ -2734,7 +2822,7 @@ async function loadCipherPanel() {
   try {
     const mRes = await api('/api/v1/cipher/models');
     for (const [selId, chosen] of [['cipher-chat-model', mRes.chat_model], ['cipher-critic-model', mRes.critic_model]]) {
-      const sel = document.getElementById(selId);
+      const sel = $(selId);
       sel.replaceChildren();
       for (const m of mRes.models || []) {
         const opt = el('option', { value: m.name, text: `${m.name} (${m.parameter_size || m.size_gb + 'G'})` });
@@ -2748,7 +2836,7 @@ async function loadCipherPanel() {
   try {
     const tRes = await api('/api/v1/cipher/traps');
     const traps = tRes.traps || {};
-    const list = document.getElementById('cipher-traps-list');
+    const list = $('cipher-traps-list');
     list.replaceChildren();
     for (const [key, t] of Object.entries(traps)) {
       list.appendChild(
@@ -2793,7 +2881,7 @@ async function loadCipherPanel() {
   await loadCipherLoops();
 }
 
-document.getElementById('cipher-start-btn').addEventListener('click', async () => {
+$('cipher-start-btn').addEventListener('click', async () => {
   try {
     await api('/api/v1/cipher/start', { method: 'POST' });
     await loadCipherPanel();
@@ -2803,7 +2891,7 @@ document.getElementById('cipher-start-btn').addEventListener('click', async () =
   }
 });
 
-document.getElementById('cipher-stop-btn').addEventListener('click', async () => {
+$('cipher-stop-btn').addEventListener('click', async () => {
   try {
     const res = await api('/api/v1/cipher/stop', { method: 'POST' });
     await loadCipherPanel();
@@ -2813,25 +2901,25 @@ document.getElementById('cipher-stop-btn').addEventListener('click', async () =>
   }
 });
 
-document.getElementById('cipher-reset-btn').addEventListener('click', async () => {
+$('cipher-reset-btn').addEventListener('click', async () => {
   try {
     await api('/api/v1/cipher/reset', { method: 'POST' });
-    document.getElementById('cipher-chat-log').textContent = 'Conversation cleared.';
+    $('cipher-chat-log').textContent = 'Conversation cleared.';
     showToast('Cleared CIPHER conversation.');
   } catch (err) {
     showToast(err.message);
   }
 });
 
-document.getElementById('cipher-loops-refresh').addEventListener('click', loadCipherLoops);
+$('cipher-loops-refresh').addEventListener('click', loadCipherLoops);
 
-document.getElementById('cipher-save-models-btn').addEventListener('click', async () => {
+$('cipher-save-models-btn').addEventListener('click', async () => {
   try {
     await api('/api/v1/cipher/models/config', {
       method: 'POST',
       body: JSON.stringify({
-        chat_model: document.getElementById('cipher-chat-model').value || null,
-        critic_model: document.getElementById('cipher-critic-model').value || null,
+        chat_model: $('cipher-chat-model').value || null,
+        critic_model: $('cipher-critic-model').value || null,
       }),
     });
     showToast('Saved local Ollama model preferences.');
@@ -2841,13 +2929,17 @@ document.getElementById('cipher-save-models-btn').addEventListener('click', asyn
 });
 
 async function saveCipherProviderConfig() {
+  if (state.cipherProvidersSupported === false) {
+    showToast('Standard local Ollama CIPHER engine does not support cloud provider switching.');
+    return;
+  }
   try {
     const res = await api('/api/v1/cipher/providers', {
       method: 'POST',
       body: JSON.stringify({
-        preferred_provider: document.getElementById('cipher-provider-select').value,
-        privacy_mode: document.getElementById('cipher-privacy-select').value,
-        cache_enabled: document.getElementById('cipher-cache-chk').checked,
+        preferred_provider: $('cipher-provider-select').value,
+        privacy_mode: $('cipher-privacy-select').value,
+        cache_enabled: $('cipher-cache-chk').checked,
       }),
     });
     renderProviderData(res);
@@ -2857,12 +2949,51 @@ async function saveCipherProviderConfig() {
   }
 }
 
-document.getElementById('cipher-save-providers-btn').addEventListener('click', saveCipherProviderConfig);
-document.getElementById('cipher-provider-select').addEventListener('change', saveCipherProviderConfig);
-document.getElementById('cipher-privacy-select').addEventListener('change', saveCipherProviderConfig);
-document.getElementById('cipher-cache-chk').addEventListener('change', saveCipherProviderConfig);
-document.getElementById('cipher-vault-refresh-btn').addEventListener('click', loadCipherVault);
-document.getElementById('cipher-vault-clear-btn').addEventListener('click', async () => {
+$('clear-phone-memory-btn').addEventListener('click', async () => {
+  try {
+    const res = await api('/api/v1/session/clear-mobile-memory', { method: 'POST', body: '{}' });
+    clearTransientInputs();
+    $('home-jarvis-reply').textContent = 'Ready — cleared phone session memory.';
+    $('cipher-chat-log').textContent = 'Phone session memory cleared.';
+    $('agy-job-output').textContent = 'No headless task run yet.';
+    showToast(`Cleared mobile memory (jobs=${res.jobs_removed || 0}, convs=${res.conversations_cleaned || 0}).`);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('cipher-agy-btn').addEventListener('click', async () => {
+  const form = $('cipher-chat-form');
+  if (!form.reportValidity()) return;
+  const input = $('cipher-chat-input');
+  const btn = $('cipher-agy-btn');
+  const msg = input.value.trim();
+  input.value = '';
+  btn.disabled = true;
+  appendCipherChat('user', `[Antigravity] ${msg}`);
+  const botNode = appendCipherChat('jarvis', 'Running Antigravity...', 'agy');
+  try {
+    const job = await runAntigravityPrompt(msg, (j) => {
+      updateCipherChatNode(botNode, j.reply || (j.lines || []).join('\n') || 'Working...', `agy · ${j.status}`);
+    });
+    updateCipherChatNode(
+      botNode,
+      job.reply || (job.lines || []).join('\n') || `Finished (${job.status})`,
+      `Antigravity · ${job.status}`
+    );
+  } catch (err) {
+    updateCipherChatNode(botNode, err.message, 'agy error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('cipher-save-providers-btn').addEventListener('click', saveCipherProviderConfig);
+$('cipher-provider-select').addEventListener('change', saveCipherProviderConfig);
+$('cipher-privacy-select').addEventListener('change', saveCipherProviderConfig);
+$('cipher-cache-chk').addEventListener('change', saveCipherProviderConfig);
+$('cipher-vault-refresh-btn').addEventListener('click', loadCipherVault);
+$('cipher-vault-clear-btn').addEventListener('click', async () => {
   try {
     const res = await api('/api/v1/cipher/vault', { method: 'DELETE' });
     showToast(`Cleared ${res.cleared_records ?? 0} encrypted vault entries.`);
@@ -2872,17 +3003,17 @@ document.getElementById('cipher-vault-clear-btn').addEventListener('click', asyn
   }
 });
 
-document.getElementById('cipher-chat-form').addEventListener('submit', async (e) => {
+$('cipher-chat-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
-  const input = document.getElementById('cipher-chat-input');
+  const input = $('cipher-chat-input');
   const msg = input.value.trim();
   input.value = '';
   appendCipherChat('user', msg);
   const botNode = appendCipherChat('jarvis', 'Thinking...', 'streaming');
   try {
-    const chatModel = document.getElementById('cipher-chat-model').value || null;
-    const provider = document.getElementById('cipher-provider-select').value || null;
+    const chatModel = $('cipher-chat-model').value || null;
+    const provider = $('cipher-provider-select').value || null;
     const res = await streamCipherPrompt(
       msg,
       chatModel,
@@ -2906,20 +3037,23 @@ document.getElementById('cipher-chat-form').addEventListener('submit', async (e)
   }
 });
 
-document.getElementById('cipher-loop-form').addEventListener('submit', async (e) => {
+$('cipher-loop-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (!e.currentTarget.reportValidity()) return;
-  const probeUrl = document.getElementById('cipher-loop-probe-url').value.trim();
-  const probeStart = document.getElementById('cipher-loop-probe-start').value.trim();
-  const probeText = document.getElementById('cipher-loop-probe-text').value.trim();
-  const verifyCmd = document.getElementById('cipher-loop-verify').value.trim();
+  const form = e.currentTarget;
+  if (!form.reportValidity() || form.dataset.busy === '1') return;
+  const goalEl = $('cipher-loop-goal');
+  const scriptEl = $('cipher-loop-script');
+  const probeUrl = $('cipher-loop-probe-url').value.trim();
+  const probeStart = $('cipher-loop-probe-start').value.trim();
+  const probeText = $('cipher-loop-probe-text').value.trim();
+  const verifyCmd = $('cipher-loop-verify').value.trim();
   const payload = {
-    workspace: document.getElementById('cipher-loop-workspace').value.trim(),
-    goal: document.getElementById('cipher-loop-goal').value.trim(),
-    user_script: document.getElementById('cipher-loop-script').value.trim(),
+    workspace: $('cipher-loop-workspace').value.trim() || state.overview?.active_project || state.overview?.suggested_workspace || '',
+    goal: goalEl.value.trim(),
+    user_script: scriptEl.value.trim(),
     verify_commands: verifyCmd ? [verifyCmd] : [],
-    max_iterations: Number(document.getElementById('cipher-loop-iters').value || 3),
-    model: document.getElementById('cipher-critic-model').value || null,
+    max_iterations: Number($('cipher-loop-iters').value || 3),
+    model: $('cipher-critic-model').value || null,
   };
   if (probeUrl && probeStart) {
     payload.launch_probe = {
@@ -2928,35 +3062,43 @@ document.getElementById('cipher-loop-form').addEventListener('submit', async (e)
       expected_text: probeText || null,
     };
   }
+  form.dataset.busy = '1';
+  const submitBtn = form.querySelector('button[type="submit"]');
+  if (submitBtn) submitBtn.disabled = true;
+  goalEl.value = '';
+  scriptEl.value = '';
   try {
     const res = await api('/api/v1/cipher/loops', { method: 'POST', body: JSON.stringify(payload) });
     showToast(`Started verify loop ${res.loop?.id || ''}`);
     await loadCipherLoops();
   } catch (err) {
     showToast(err.message);
+  } finally {
+    delete form.dataset.busy;
+    if (submitBtn) submitBtn.disabled = false;
   }
 });
 
 /* System controls */
-document.getElementById('pair-target-auto').addEventListener('click', () => loadPairing('auto').catch((err) => showToast(err.message)));
-document.getElementById('pair-target-relay').addEventListener('click', () => loadPairing('relay').catch((err) => showToast(err.message)));
-document.getElementById('pair-target-lan').addEventListener('click', () => loadPairing('lan').catch((err) => showToast(err.message)));
-document.getElementById('pair-target-wg').addEventListener('click', () => loadPairing('wg').catch((err) => showToast(err.message)));
+$('pair-target-auto').addEventListener('click', () => loadPairing('auto').catch((err) => showToast(err.message)));
+$('pair-target-relay').addEventListener('click', () => loadPairing('relay').catch((err) => showToast(err.message)));
+$('pair-target-lan').addEventListener('click', () => loadPairing('lan').catch((err) => showToast(err.message)));
+$('pair-target-wg').addEventListener('click', () => loadPairing('wg').catch((err) => showToast(err.message)));
 
-document.getElementById('relay-config-form').addEventListener('submit', async (e) => {
+$('relay-config-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
-    const secretVal = document.getElementById('relay-secret-input').value.trim();
+    const secretVal = $('relay-secret-input').value.trim();
     const res = await api('/api/v1/relay/config', {
       method: 'POST',
       body: JSON.stringify({
-        relay_url: document.getElementById('relay-url-input').value.trim(),
-        enabled: document.getElementById('relay-enabled-chk').checked,
+        relay_url: $('relay-url-input').value.trim(),
+        enabled: $('relay-enabled-chk').checked,
         shared_secret: secretVal || null,
       }),
     });
-    document.getElementById('relay-secret-input').value = '';
-    document.getElementById('relay-remote-url').textContent = res.remote_base_url || '—';
+    $('relay-secret-input').value = '';
+    $('relay-remote-url').textContent = res.remote_base_url || '—';
     await loadRelayStatus();
     await loadPairing('relay');
     showToast('Saved cross-network relay configuration.');
@@ -2965,14 +3107,14 @@ document.getElementById('relay-config-form').addEventListener('submit', async (e
   }
 });
 
-document.getElementById('relay-rotate-btn').addEventListener('click', async () => {
+$('relay-rotate-btn').addEventListener('click', async () => {
   if (!(await confirmAction('Rotate relay Device ID? Existing Render bookmarks will stop working.'))) return;
   try {
     await api('/api/v1/relay/config', {
       method: 'POST',
       body: JSON.stringify({
-        relay_url: document.getElementById('relay-url-input').value.trim(),
-        enabled: document.getElementById('relay-enabled-chk').checked,
+        relay_url: $('relay-url-input').value.trim(),
+        enabled: $('relay-enabled-chk').checked,
         rotate_device: true,
       }),
     });
@@ -2984,8 +3126,8 @@ document.getElementById('relay-rotate-btn').addEventListener('click', async () =
   }
 });
 
-document.getElementById('relay-copy-url-btn').addEventListener('click', async () => {
-  const txt = document.getElementById('relay-remote-url').textContent;
+$('relay-copy-url-btn').addEventListener('click', async () => {
+  const txt = $('relay-remote-url').textContent;
   if (!txt || txt === '—') return;
   await copyText(txt).then(() => showToast('Copied relay URL.')).catch((err) => showToast(err.message));
 });
@@ -3000,7 +3142,7 @@ const PRIVACY_TOGGLES = [
 ];
 
 for (const [elemId, fieldKey] of PRIVACY_TOGGLES) {
-  document.getElementById(elemId).addEventListener('change', async (e) => {
+  $(elemId).addEventListener('change', async (e) => {
     const chk = e.currentTarget;
     try {
       await api('/api/v1/privacy/policy', {
@@ -3017,7 +3159,7 @@ for (const [elemId, fieldKey] of PRIVACY_TOGGLES) {
   });
 }
 
-document.getElementById('privacy-run-check-btn').addEventListener('click', async () => {
+$('privacy-run-check-btn').addEventListener('click', async () => {
   try {
     await loadPrivacyStatus();
     await loadPrivacyAudit();
@@ -3026,23 +3168,23 @@ document.getElementById('privacy-run-check-btn').addEventListener('click', async
     showToast(err.message);
   }
 });
-document.getElementById('privacy-refresh-audit-btn').addEventListener('click', loadPrivacyAudit);
-document.getElementById('feedback-refresh-btn').addEventListener('click', loadFeedback);
+$('privacy-refresh-audit-btn').addEventListener('click', loadPrivacyAudit);
+$('feedback-refresh-btn').addEventListener('click', loadFeedback);
 
-document.getElementById('feedback-form').addEventListener('submit', async (e) => {
+$('feedback-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
     await api('/api/v1/feedback', {
       method: 'POST',
       body: JSON.stringify({
-        category: document.getElementById('feedback-category').value,
-        rating: Number(document.getElementById('feedback-rating').value || 5),
-        keep_notes: document.getElementById('feedback-keep').value.trim(),
-        change_notes: document.getElementById('feedback-change').value.trim(),
+        category: $('feedback-category').value,
+        rating: Number($('feedback-rating').value || 5),
+        keep_notes: $('feedback-keep').value.trim(),
+        change_notes: $('feedback-change').value.trim(),
       }),
     });
     e.currentTarget.reset();
-    document.getElementById('feedback-rating').value = '5';
+    $('feedback-rating').value = '5';
     await loadFeedback();
     showToast('Saved feedback note.');
   } catch (err) {
@@ -3050,20 +3192,20 @@ document.getElementById('feedback-form').addEventListener('submit', async (e) =>
   }
 });
 
-document.getElementById('adb-reverse-btn').addEventListener('click', async () => {
+$('adb-reverse-btn').addEventListener('click', async () => {
   try {
     const res = await api('/api/v1/mobile/adb-reverse', { method: 'POST', body: JSON.stringify({}) });
-    document.getElementById('pair-url-preview').textContent = res.adb_reverse.local_url;
-    setQrImage(document.getElementById('pair-qr-img'), res.qr_svg);
-    document.getElementById('pair-qr-fallback').hidden = Boolean(res.qr_svg);
+    $('pair-url-preview').textContent = res.adb_reverse.local_url;
+    setQrImage($('pair-qr-img'), res.qr_svg);
+    $('pair-qr-fallback').hidden = Boolean(res.qr_svg);
     showToast(`USB ADB active for ${res.adb_reverse.serial}`);
   } catch (err) {
     showToast(err.message);
   }
 });
 
-document.getElementById('copy-pair-url-btn').addEventListener('click', async () => {
-  const url = document.getElementById('pair-url-preview').textContent;
+$('copy-pair-url-btn').addEventListener('click', async () => {
+  const url = $('pair-url-preview').textContent;
   if (!url || url === '—') return;
   try {
     await copyText(url);
@@ -3073,15 +3215,15 @@ document.getElementById('copy-pair-url-btn').addEventListener('click', async () 
   }
 });
 
-document.getElementById('wg-init-form').addEventListener('submit', async (e) => {
+$('wg-init-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
   try {
     await api('/api/v1/wireguard/init', {
       method: 'POST',
       body: JSON.stringify({
-        endpoint: document.getElementById('wg-endpoint').value.trim(),
-        listen_port: Number(document.getElementById('wg-port').value || 51820),
+        endpoint: $('wg-endpoint').value.trim(),
+        listen_port: Number($('wg-port').value || 51820),
       }),
     });
     await loadWireguard();
@@ -3091,10 +3233,10 @@ document.getElementById('wg-init-form').addEventListener('submit', async (e) => 
   }
 });
 
-document.getElementById('wg-peer-form').addEventListener('submit', async (e) => {
+$('wg-peer-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
-  const input = document.getElementById('wg-peer-name');
+  const input = $('wg-peer-name');
   try {
     const res = await api('/api/v1/wireguard/peers', {
       method: 'POST',
@@ -3108,7 +3250,7 @@ document.getElementById('wg-peer-form').addEventListener('submit', async (e) => 
   }
 });
 
-document.getElementById('wol-add-form').addEventListener('submit', async (e) => {
+$('wol-add-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!e.currentTarget.reportValidity()) return;
   const form = e.currentTarget;
@@ -3116,8 +3258,8 @@ document.getElementById('wol-add-form').addEventListener('submit', async (e) => 
     await api('/api/v1/wol/targets', {
       method: 'POST',
       body: JSON.stringify({
-        name: document.getElementById('wol-name').value.trim(),
-        mac: document.getElementById('wol-mac').value.trim(),
+        name: $('wol-name').value.trim(),
+        mac: $('wol-mac').value.trim(),
       }),
     });
     form.reset();
@@ -3128,15 +3270,15 @@ document.getElementById('wol-add-form').addEventListener('submit', async (e) => 
   }
 });
 
-document.getElementById('laptop-procs-refresh').addEventListener('click', loadLaptopProcesses);
-document.getElementById('laptop-proc-filter').addEventListener('input', () => {
-  clearTimeout(document.getElementById('laptop-proc-filter')._t);
-  document.getElementById('laptop-proc-filter')._t = setTimeout(loadLaptopProcesses, 250);
+$('laptop-procs-refresh').addEventListener('click', loadLaptopProcesses);
+$('laptop-proc-filter').addEventListener('input', () => {
+  clearTimeout($('laptop-proc-filter')._t);
+  $('laptop-proc-filter')._t = setTimeout(loadLaptopProcesses, 250);
 });
 
-document.getElementById('artifact-copy-btn').addEventListener('click', async () => {
+$('artifact-copy-btn').addEventListener('click', async () => {
   try {
-    await copyText(document.getElementById('artifact-pre').textContent);
+    await copyText($('artifact-pre').textContent);
     showToast('Copied to clipboard.');
   } catch (err) {
     showToast(err.message);
@@ -3146,15 +3288,15 @@ document.getElementById('artifact-copy-btn').addEventListener('click', async () 
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
   state.deferredInstallPrompt = e;
-  document.getElementById('install-pwa-btn').hidden = false;
+  $('install-pwa-btn').hidden = false;
 });
 
-document.getElementById('install-pwa-btn').addEventListener('click', async () => {
+$('install-pwa-btn').addEventListener('click', async () => {
   if (!state.deferredInstallPrompt) return;
   state.deferredInstallPrompt.prompt();
   await state.deferredInstallPrompt.userChoice;
   state.deferredInstallPrompt = null;
-  document.getElementById('install-pwa-btn').hidden = true;
+  $('install-pwa-btn').hidden = true;
 });
 
 async function bootstrap() {
@@ -3205,25 +3347,24 @@ async function bootstrap() {
       updateTransportBadge();
       updateAuthButton();
       openAuthDialog();
-      document.getElementById('auth-error').textContent = err.message || 'Unable to reach Strain server.';
+      $('auth-error').textContent = err.message || 'Unable to reach Strain server.';
     }
   }
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) return;
-  stopCameraPeek();
-  clearInterval(state.cipherLoopTimer);
-  state.cipherLoopTimer = null;
+  if (document.hidden) stopAllTimers();
 });
-window.addEventListener('pagehide', () => {
-  stopCameraPeek();
-  clearInterval(state.cipherLoopTimer);
-  state.cipherLoopTimer = null;
+window.addEventListener('pagehide', stopAllTimers);
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) {
+    stopAllTimers();
+    clearTransientInputs();
+  }
 });
 
 bootstrap().catch((err) => {
   openAuthDialog();
-  document.getElementById('auth-error').textContent = err.message;
+  $('auth-error').textContent = err.message;
   showToast(err.message);
 });
