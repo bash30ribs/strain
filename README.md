@@ -106,4 +106,4 @@ cd "/home/ribs/For Ide/Strain"
 .venv/bin/strain privacy check
 ```
 
-See [USER_GUIDE.md](./USER_GUIDE.md) for full commercial overview, vacation remote workflow, API reference, security boundaries, and troubleshooting.
+See [USER_GUIDE.md](./USER_GUIDE.md) for full commercial overview, vacation remote workflow, API reference, security boundaries, and troubleshooting, and [CHANGELOG.md](./CHANGELOG.md) for the chronological work log.
