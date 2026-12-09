@@ -103,7 +103,9 @@ def test_laptop_fs_security_boundaries_and_editing(tmp_path: Path) -> None:
     assert bin_prev["editable"] is False
 
 
-def test_laptop_process_guards_and_launcher() -> None:
+def test_laptop_process_guards_and_launcher(monkeypatch: pytest.MonkeyPatch) -> None:
+    import strain.laptop as laptop_mod
+
     procs = list_processes(limit=10)
     assert procs
 
@@ -123,6 +125,11 @@ def test_laptop_process_guards_and_launcher() -> None:
     assert dry["kind"] == "url"
     assert dry["command"][-1] == "https://127.0.0.1:8420"
 
+    # Never invoke real Hyprland closewindow against the desktop when killing a headless process
+    hypr_calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(laptop_mod, "_hypr_clients", lambda: [])
+    monkeypatch.setattr(laptop_mod, "_hypr_dispatch", lambda *a, **k: hypr_calls.append(a))
+
     # Spawn a real stubborn process that ignores SIGTERM; verify terminate_process escalates and kills it!
     stubborn = subprocess.Popen(
         [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"]
@@ -133,6 +140,7 @@ def test_laptop_process_guards_and_launcher() -> None:
         assert res["closed"] is True
         assert res["signal"] == "SIGTERM+SIGKILL"
         assert not psutil.pid_exists(stubborn.pid)
+        assert hypr_calls == []
     finally:
         if psutil.pid_exists(stubborn.pid):
             stubborn.kill()
@@ -234,6 +242,11 @@ def test_window_close_and_quick_controls_api(tmp_path: Path, monkeypatch: pytest
     elapsed_ms = (time.monotonic() - t0) * 1000
     assert elapsed_ms < 500 or adb_res.devices is not None
 
+    # Isolate Hyprland window queries/dispatchers so killing stubborn never touches real desktop windows
+    hypr_close_calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(laptop_mod, "_hypr_clients", lambda: [])
+    monkeypatch.setattr(laptop_mod, "_hypr_dispatch", lambda *a, **k: hypr_close_calls.append(a))
+
     stubborn = subprocess.Popen(
         [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"]
     )
@@ -249,6 +262,9 @@ def test_window_close_and_quick_controls_api(tmp_path: Path, monkeypatch: pytest
             assert close_res.status_code == 200
             assert close_res.json()["closed"] is True
             assert not psutil.pid_exists(stubborn.pid)
+            assert hypr_close_calls == []
+
+            monkeypatch.undo()
 
             vol = client.post("/api/v1/laptop/quick", json={"action": "volume_status"})
             assert vol.status_code == 200
@@ -373,6 +389,43 @@ def test_window_close_and_quick_controls_api(tmp_path: Path, monkeypatch: pytest
         if psutil.pid_exists(stubborn.pid):
             stubborn.kill()
             stubborn.wait()
+
+
+def test_close_window_lua_table_syntax_and_no_stray_pid_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    import strain.laptop as laptop_mod
+
+    lua_close_calls: list[list[str]] = []
+    close_state = [{"address": "0x5555", "pid": 777666, "class": "kitty", "title": "Term"}]
+    monkeypatch.setattr(laptop_mod.shutil, "which", lambda name: "/usr/bin/hyprctl" if name == "hyprctl" else None)
+    monkeypatch.setattr(laptop_mod, "_hypr_clients", lambda: list(close_state))
+
+    def fake_lua_close_run(args, **kw):
+        lua_close_calls.append(list(args))
+        if len(args) >= 4 and args[2] == "closewindow":
+            return SimpleNamespace(returncode=7, stdout="", stderr="Note: dispatch in lua is a shorthand for hl.dispatch(...)")
+        if args == ["/usr/bin/hyprctl", "dispatch", 'hl.dsp.window.close({ window = "address:0x5555" })']:
+            close_state.clear()
+            return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(laptop_mod.subprocess, "run", fake_lua_close_run)
+    closed_lua = laptop_mod.close_window_or_app(address="0x5555")
+    assert closed_lua["closed"] is True
+    assert ["/usr/bin/hyprctl", "dispatch", 'hl.dsp.window.close({ window = "address:0x5555" })'] in lua_close_calls
+
+    lua_close_calls.clear()
+    with pytest.raises(FileNotFoundError):
+        laptop_mod.close_window_or_app(address="0xdead")
+    missing_pid_res = laptop_mod.close_window_or_app(pid=999999)
+    assert missing_pid_res["closed"] is True
+    assert lua_close_calls == []
+
+    # PID that actually owns a window resolves to its verified address rather than bare pid:...
+    close_state[:] = [{"address": "0x5555", "pid": 777666, "class": "kitty", "title": "Term"}]
+    closed_by_pid = laptop_mod.close_window_or_app(pid=777666)
+    assert closed_by_pid["closed"] is True
+    assert ["/usr/bin/hyprctl", "dispatch", 'hl.dsp.window.close({ window = "address:0x5555" })'] in lua_close_calls
 
 
 @pytest.mark.asyncio

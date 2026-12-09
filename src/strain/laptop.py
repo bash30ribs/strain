@@ -659,6 +659,17 @@ def _hypr_dispatch(
     return proc
 
 
+def _close_hypr_address(hyprctl: str, address: str, *, timeout: float = 3.0) -> subprocess.CompletedProcess[str]:
+    """Gracefully close a verified Hyprland window by exact address using Lua table syntax."""
+    return _hypr_dispatch(
+        hyprctl,
+        "closewindow",
+        f"address:{address}",
+        f'hl.dsp.window.close({{ window = "address:{address}" }})',
+        timeout=timeout,
+    )
+
+
 def focus_window(address: str) -> dict[str, Any]:
     """Bring an open desktop window to the foreground on Hyprland."""
     addr = (address or "").strip()
@@ -753,17 +764,16 @@ def close_window_or_app(
         addr = address.strip()
         if not _SAFE_HYPR_ADDR_RE.match(addr):
             raise LaptopPathError(f"Invalid Hyprland window address: {address!r}")
+        addr_matched = False
         for c in _hypr_clients():
-            if str(c.get("address") or "").lower() == addr.lower() and c.get("pid"):
-                target_pids.append(int(c["pid"]))
-        if hyprctl:
-            proc = _hypr_dispatch(
-                hyprctl,
-                "closewindow",
-                f"address:{addr}",
-                f'hl.dsp.window.close("address:{addr}")',
-                timeout=3.0,
-            )
+            if str(c.get("address") or "").lower() == addr.lower():
+                addr_matched = True
+                if c.get("pid"):
+                    target_pids.append(int(c["pid"]))
+        # Never dispatch window.close unless the address actually exists in Hyprland clients
+        # (Hyprland Lua falls back to closing the active window if target syntax is empty/invalid).
+        if hyprctl and addr_matched:
+            proc = _close_hypr_address(hyprctl, addr, timeout=3.0)
             if proc.returncode == 0:
                 closed_addrs.append(addr)
     elif app_name:
@@ -775,13 +785,7 @@ def close_window_or_app(
             addr = str(c.get("address") or "")
             if needle in hay and addr and _SAFE_HYPR_ADDR_RE.match(addr):
                 if hyprctl:
-                    proc = _hypr_dispatch(
-                        hyprctl,
-                        "closewindow",
-                        f"address:{addr}",
-                        f'hl.dsp.window.close("address:{addr}")',
-                        timeout=3.0,
-                    )
+                    proc = _close_hypr_address(hyprctl, addr, timeout=3.0)
                     if proc.returncode == 0:
                         closed_addrs.append(addr)
                 if c.get("pid"):
@@ -790,13 +794,12 @@ def close_window_or_app(
     if pid is not None:
         target_pids.append(int(pid))
         if hyprctl and not address:
-            _hypr_dispatch(
-                hyprctl,
-                "closewindow",
-                f"pid:{int(pid)}",
-                f'hl.dsp.window.close("pid:{int(pid)}")',
-                timeout=2.0,
-            )
+            for c in _hypr_clients():
+                c_addr = str(c.get("address") or "")
+                if c.get("pid") == int(pid) and _SAFE_HYPR_ADDR_RE.match(c_addr) and c_addr not in closed_addrs:
+                    proc = _close_hypr_address(hyprctl, c_addr, timeout=2.0)
+                    if proc.returncode == 0:
+                        closed_addrs.append(c_addr)
 
     if closed_addrs:
         deadline = time.monotonic() + 2.5
@@ -863,16 +866,13 @@ def close_window_or_app(
 def terminate_process(pid: int, *, force: bool = True) -> dict[str, Any]:
     """Terminate a user-owned non-critical process & its children (with SIGKILL fallback if stuck)."""
     proc_name, count, closed = _kill_process_tree(pid, force=force)
-    # Best effort cleanup of any Hyprland window tied to this PID
+    # Best-effort cleanup ONLY for Hyprland windows actually owned by this PID
     hyprctl = shutil.which("hyprctl")
     if hyprctl:
-        _hypr_dispatch(
-            hyprctl,
-            "closewindow",
-            f"pid:{int(pid)}",
-            f'hl.dsp.window.close("pid:{int(pid)}")',
-            timeout=1.5,
-        )
+        for c in _hypr_clients():
+            c_addr = str(c.get("address") or "")
+            if c.get("pid") == int(pid) and _SAFE_HYPR_ADDR_RE.match(c_addr):
+                _close_hypr_address(hyprctl, c_addr, timeout=1.5)
     return {
         "pid": pid,
         "name": proc_name,
